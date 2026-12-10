@@ -12,7 +12,7 @@ import java.io.File
 
 /** Installs and updates the bundled OBHOD server; more servers come from obhod:// links. */
 object ObhodBootstrap {
-    private const val ASSET_VERSION = 8
+    private const val ASSET_VERSION = 9
     private const val PREFS_NAME = "obhod_bootstrap"
     private const val PREFS_VERSION = "asset_version"
 
@@ -88,6 +88,10 @@ object ObhodBootstrap {
         }
         if (installedAssetVersion >= ASSET_VERSION) return
 
+        val availableAssets = context.assets.list("obhod").orEmpty().toSet()
+        val availableProfiles = bundledProfiles.filter { it.asset.substringAfterLast('/') in availableAssets }
+        if (availableProfiles.isEmpty()) return
+
         var selectFirstProfile = Settings.selectedProfile == -1L
         val legacyProfiles = existing.filter { it.name in legacyProfileNames }
         if (legacyProfiles.any { it.id == Settings.selectedProfile }) {
@@ -102,7 +106,7 @@ object ObhodBootstrap {
         legacyConfigFiles.forEach { File(configDirectory, it).delete() }
         var firstProfileId = -1L
 
-        for ((index, item) in bundledProfiles.withIndex()) {
+        for ((index, item) in availableProfiles.withIndex()) {
             val content = context.assets.open(item.asset).bufferedReader().use { it.readText() }
             Libbox.checkConfig(content)
 

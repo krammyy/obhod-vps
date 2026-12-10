@@ -20,7 +20,7 @@ import urllib.request
 from pathlib import Path
 
 APP_NAME = "OBHOD"
-APP_VERSION = "2.6.1"
+APP_VERSION = "2.6.5"
 DEVELOPER = "krammy"
 BUNDLED_SERVER_FILE = "server.json"
 TUN_NAME = "obh"
@@ -51,14 +51,19 @@ DEFAULT_LISTS: dict[str, list[str]] = {
         "vkuserlive.net", "vkvideo.ru", "vkmessenger.com", "vk-apps.com",
         "vkforms.ru", "mvk.com",
     ],
-    # Safety net for connections whose hostname the sniffer cannot read in time.
-    "always_direct_cidr": ["87.240.128.0/18", "95.213.0.0/18"],
+    # VK/OK and Mail.ru ranges. The app cannot sniff the hostname (see
+    # build_config), so routing for these domains is done by IP.
+    "always_direct_cidr": [
+        "87.240.128.0/18", "95.213.0.0/18", "93.186.224.0/20", "90.156.232.0/21",
+    ],
     # Work mode only.
     "work_direct_domains": [
         "discord.com", "discord.gg", "discord.media", "discordapp.com",
         "discordapp.net", "discordcdn.com", "discord.gift", "telegram.org",
         "t.me", "telegram.me", "cdn-telegram.org",
     ],
+    # Optional IP ranges that go direct only in Work mode.
+    "work_direct_cidr": [],
     # Always through the VPS, even when a direct list above matches.
     "proxy_domains": [],
     # Applications (process names) that always go through the VPS, whatever the
@@ -73,6 +78,7 @@ DEFAULT_LISTS: dict[str, list[str]] = {
 LIST_TITLES = {
     "always_direct_domains": "Напрямую всегда",
     "work_direct_domains": "Напрямую в «Работе»",
+    "work_direct_cidr": "Подсети в «Работе»",
     "proxy_domains": "Всегда через VPS",
     "proxy_apps": "Приложения через VPS",
     "direct_apps": "Приложения напрямую",
@@ -82,6 +88,7 @@ LIST_TITLES = {
 LIST_TABS = {
     "always_direct_domains": "Напрямую",
     "work_direct_domains": "Работа",
+    "work_direct_cidr": "Работа (IP)",
     "proxy_domains": "Через VPS",
     "proxy_apps": "Приложения",
     "direct_apps": "Прил. мимо",
@@ -93,6 +100,9 @@ LIST_HINTS = {
                              "а DNS для них спрашивается у локального резолвера. По умолчанию — VK.",
     "work_direct_domains": "Домены, которые идут напрямую только в режиме «Работа». "
                            "По умолчанию — Discord и Telegram.",
+    "work_direct_cidr": "IP-подсети (CIDR), которые идут напрямую только в режиме «Работа». "
+                        "По умолчанию — диапазоны Telegram: его домены без разбора SNI "
+                        "сопоставить нельзя, а подсети работают всегда.",
     "proxy_domains": "Домены, которые всегда идут через VPS. Приоритет выше, чем у списков «напрямую».",
     "proxy_apps": "Приложения, которые всегда идут через VPS, даже если их домен есть в списках «напрямую». "
                   "Пишите имя процесса: chrome.exe в Windows, chrome в Linux. Полный путь можно вставить — "
@@ -105,9 +115,11 @@ LIST_HINTS = {
                      "корпоративный VPN, Radmin (26.0.0.0/8).",
 }
 DOMAIN_LISTS = ("always_direct_domains", "work_direct_domains", "proxy_domains")
-CIDR_LISTS = ("always_direct_cidr", "route_exclude")
+CIDR_LISTS = ("always_direct_cidr", "work_direct_cidr", "route_exclude")
 APP_LISTS = ("proxy_apps", "direct_apps")
 
+# Auto picks the fastest live transport (Hysteria2 over QUIC/UDP first,
+# falling back to Shadowsocks TCP if UDP is blocked on the current network).
 DEFAULT_OPTIONS = {"transport": "auto", "doh_server": "1.1.1.1", "mtu": 1400}
 
 _DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)*[a-z0-9-]{1,63}$")
@@ -209,6 +221,16 @@ def get_options() -> dict:
     return result
 
 
+def _idna(value: str) -> str:
+    """Кириллический домен → punycode: в SNI и DNS уходит только ASCII."""
+    if not value or value.isascii():
+        return value
+    try:
+        return value.encode("idna").decode("ascii")
+    except UnicodeError:
+        return value
+
+
 def normalize_domain(raw: str) -> str:
     value = raw.strip().lower()
     value = re.sub(r"^[a-z]+://", "", value)
@@ -245,7 +267,7 @@ def parse_list(key: str, text: str) -> list[str]:
                 continue
         else:
             value = normalize_domain(raw)
-            if not _DOMAIN_RE.match(value):
+            if not _DOMAIN_RE.match(_idna(value)):
                 errors.append(raw)
                 continue
         if value not in items:
@@ -286,7 +308,7 @@ def validate_options(transport: str, doh: str, mtu: str) -> dict:
     try:
         ipaddress.ip_address(doh)
     except ValueError:
-        if not _DOMAIN_RE.match(doh.lower()):
+        if not _DOMAIN_RE.match(_idna(doh.lower())):
             raise ValueError("DNS-сервер: нужен IP или домен DoH, например 1.1.1.1")
     try:
         mtu_value = int(mtu)
@@ -336,7 +358,7 @@ def server_from_outbounds(outbounds: list[dict], name: str) -> dict:
 
 def validate_server(server: dict) -> dict:
     host = str(server.get("host") or "").strip()
-    if not host or not (_is_ip(host) or _DOMAIN_RE.match(host.lower())):
+    if not host or not (_is_ip(host) or _DOMAIN_RE.match(_idna(host.lower()))):
         raise ValueError(f"Некорректный адрес сервера: {host!r}")
     if not server.get("hy2") and not server.get("ss"):
         raise ValueError("У сервера нет ни одного транспорта")
@@ -467,6 +489,28 @@ def server_ip(server: dict) -> str:
     return socket.gethostbyname(host)
 
 
+def server_addresses() -> set[str]:
+    """Every address that counts as "the tunnel is up".
+
+    One VM can answer on several public IPv4 addresses and the exit address is
+    the machine's primary one, not necessarily the host the client dials. A
+    strict comparison with that host rejects a perfectly working tunnel, so any
+    configured server address is accepted.
+    """
+    addresses: set[str] = set()
+    for server in list_servers() or []:
+        try:
+            addresses.add(server_ip(server))
+        except OSError:
+            continue
+    try:
+        addresses.add(server_ip(active_server()))
+    except Exception:
+        pass
+    addresses.discard("")
+    return addresses
+
+
 def server_label(server: dict | None) -> str:
     if not server:
         return "нет сервера"
@@ -504,15 +548,26 @@ def export_link(server: dict) -> str:
 
 
 def import_link(text: str) -> dict:
-    text = text.strip()
-    if not text.startswith(LINK_SCHEME):
+    """Ссылка может прийти с переносами строк и лишним текстом — вычищаем."""
+    raw = text or ""
+    index = raw.lower().find("obhod://")
+    if index < 0:
         raise ValueError("Ожидается ссылка вида obhod://add?d=…")
-    blob = text[len(LINK_SCHEME):].split("&", 1)[0]
+    link = re.sub(r"\s+", "", raw[index:])
+    if link[:len(LINK_SCHEME)].lower() != LINK_SCHEME:
+        raise ValueError("Ожидается ссылка вида obhod://add?d=…")
+    blob = link[len(LINK_SCHEME):]
+    match = re.match(r"[A-Za-z0-9_\-=]+", blob)
+    blob = match.group(0) if match else ""
+    if not blob:
+        raise ValueError("В ссылке нет данных сервера")
     blob += "=" * (-len(blob) % 4)
     try:
         payload = json.loads(base64.urlsafe_b64decode(blob.encode("ascii")).decode("utf-8"))
     except Exception as exc:
         raise ValueError(f"Ссылка повреждена: {exc}")
+
+
     if payload.get("v") != 1:
         raise ValueError("Неподдерживаемая версия ссылки")
     server = {"id": new_server_id(), "name": payload.get("n") or payload.get("h"), "host": payload.get("h"),
@@ -570,7 +625,7 @@ def build_outbounds(server: dict, transport: str) -> tuple[list[dict], str]:
     if len(tags) > 1:
         outbounds.append({
             "type": "urltest", "tag": "auto", "outbounds": tags,
-            "url": "https://1.1.1.1/cdn-cgi/trace", "interval": "3m", "tolerance": 80,
+            "url": "https://1.1.1.1/cdn-cgi/trace", "interval": "2m", "tolerance": 80,
             "idle_timeout": "5m", "interrupt_exist_connections": False,
         })
         final = "auto"
@@ -586,15 +641,21 @@ def build_config(mode: str = "work", server: dict | None = None, target: str = "
     server = server or active_server()
     lists = get_lists()
     options = get_options()
+    proxy_domains = [_idna(d) for d in lists["proxy_domains"]]
+    direct_domains = [_idna(d) for d in lists["always_direct_domains"]]
+    work_domains = [_idna(d) for d in lists["work_direct_domains"]]
     host_ip = server_ip(server)
     privacy = mode == "privacy"
     android = target == "android"
     outbounds, final = build_outbounds(server, options["transport"])
     tags = {o["tag"] for o in outbounds}
-    dns_detour = "ss" if "ss" in tags else "hy2"
+    dns_detour = "auto" if "auto" in tags else ("hy2" if "hy2" in tags else "ss")
 
+    # Hijack port 53 immediately at L4 so TUN DNS (198.18.0.2:53) never leaks
+    # to the VPS even before sniffing, then sniff SNI/HTTP/QUIC for domain rules.
     route_rules: list[dict] = [
-        {"action": "sniff", "timeout": "150ms"},
+        {"port": 53, "action": "hijack-dns"},
+        {"action": "sniff", "timeout": "300ms"},
         {"protocol": "dns", "action": "hijack-dns"},
         {"ip_cidr": [f"{host_ip}/32"], "outbound": "direct"},
         {"ip_is_private": True, "outbound": "direct"},
@@ -603,24 +664,26 @@ def build_config(mode: str = "work", server: dict | None = None, target: str = "
         route_rules.append({"process_name": lists["direct_apps"], "outbound": "direct"})
     if not android and lists.get("proxy_apps"):
         route_rules.append({"process_name": lists["proxy_apps"], "outbound": final})
-    if lists["proxy_domains"]:
-        route_rules.append({"domain_suffix": lists["proxy_domains"], "outbound": final})
-    if lists["always_direct_domains"]:
-        route_rules.append({"domain_suffix": lists["always_direct_domains"], "outbound": "direct"})
+    if proxy_domains:
+        route_rules.append({"domain_suffix": proxy_domains, "outbound": final})
+    if direct_domains:
+        route_rules.append({"domain_suffix": direct_domains, "outbound": "direct"})
     if lists["always_direct_cidr"]:
         route_rules.append({"ip_cidr": lists["always_direct_cidr"], "outbound": "direct"})
     if privacy:
         # The TUN owns an IPv6 route in this mode, then rejects public IPv6 so a
         # native ISP IPv6 path cannot bypass the VPS.
         route_rules.append({"ip_version": 6, "action": "reject"})
-    if mode == "work" and lists["work_direct_domains"]:
-        route_rules.append({"domain_suffix": lists["work_direct_domains"], "outbound": "direct"})
+    if mode == "work" and work_domains:
+        route_rules.append({"domain_suffix": work_domains, "outbound": "direct"})
+    if mode == "work" and lists.get("work_direct_cidr"):
+        route_rules.append({"ip_cidr": lists["work_direct_cidr"], "outbound": "direct"})
 
     dns_rules = []
-    if lists["proxy_domains"]:
-        dns_rules.append({"domain_suffix": lists["proxy_domains"], "server": "doh"})
-    if lists["always_direct_domains"]:
-        dns_rules.append({"domain_suffix": lists["always_direct_domains"], "server": "dns-local"})
+    if proxy_domains:
+        dns_rules.append({"domain_suffix": proxy_domains, "server": "doh"})
+    if direct_domains:
+        dns_rules.append({"domain_suffix": direct_domains, "server": "dns-local"})
 
     tun = {
         "type": "tun",
@@ -695,6 +758,7 @@ def start_obhod() -> tuple[bool, str]:
     server = active_server()
     mode = get_mode()
     expected_ip = server_ip(server)
+    expected_ips = server_addresses() or {expected_ip}
     emit_log(f"Запуск туннеля · {server['name']} ({server['host']}) · режим {mode}", "CMD")
     if is_obhod_on():
         if mode == "privacy":
@@ -716,6 +780,17 @@ def start_obhod() -> tuple[bool, str]:
         emit_log(f"Подготовка не удалась: {exc}", "ERROR")
         return False, str(exc)
 
+    # The provider address the traffic leaves from while no tunnel is up. Any
+    # exit address that differs from it proves the traffic went elsewhere, which
+    # also covers a VM whose primary address is not in the server list.
+    direct_ip = ""
+    try:
+        ok_direct, direct_ip = tunnel_ip()
+        if not ok_direct:
+            direct_ip = ""
+    except Exception:
+        direct_ip = ""
+
     plat.stop_singbox()
     plat.clear_leftovers()
     time.sleep(1)
@@ -736,14 +811,21 @@ def start_obhod() -> tuple[bool, str]:
     public_ip, ok_ip = "", False
     for _ in range(3):
         ok_ip, public_ip = tunnel_ip()
-        if ok_ip and public_ip == expected_ip:
+        if ok_ip and (public_ip in expected_ips or (direct_ip and public_ip != direct_ip)):
             break
         time.sleep(2)
-    if not ok_ip or public_ip != expected_ip:
+    passed = ok_ip and (public_ip in expected_ips or (direct_ip and public_ip != direct_ip))
+    if not passed:
         stop_obhod()
         detail = public_ip or "нет ответа"
         emit_log(f"Проверка IP не пройдена · {detail}", "ERROR")
-        return False, f"Туннель не прошёл проверку внешнего IP: {detail}"
+        return False, (f"Туннель не прошёл проверку внешнего IP: {detail}\n"
+                       f"Ожидался один из адресов сервера, например {expected_ip}."
+                       + (f"\nДо включения туннеля внешний IP был {direct_ip}." if direct_ip else ""))
+    if public_ip not in expected_ips:
+        emit_log(f"Выход через адрес сервера {public_ip}, которого нет в списке", "WARN")
+    elif public_ip != expected_ip:
+        emit_log(f"Выход через другой адрес того же сервера · {public_ip}", "WARN")
     emit_log(f"Внешний IP подтверждён · {public_ip}", "OK")
     if mode == "privacy":
         try:
@@ -788,7 +870,7 @@ def tunnel_ip() -> tuple[bool, str]:
 
 def privacy_status() -> tuple[bool, str]:
     ok_ip, public_ip = tunnel_ip()
-    if not ok_ip or public_ip != server_ip(active_server()):
+    if not ok_ip or public_ip not in server_addresses():
         return False, f"IP не защищён: {public_ip or 'нет ответа'}"
     if not plat.privacy_policies_ok():
         return False, "Политики браузеров не применены"

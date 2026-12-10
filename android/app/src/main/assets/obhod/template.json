@@ -37,7 +37,7 @@
           "vkforms.ru",
           "mvk.com"
         ],
-        "server": "example.invalid"
+        "server": "dns-local"
       }
     ],
     "final": "doh",
@@ -48,9 +48,9 @@
     {
       "type": "tun",
       "tag": "tun-in",
-      "interface_name": "obhod0",
+      "interface_name": "obh890010",
       "address": [
-        "192.0.2.1"
+        "198.18.0.1/30"
       ],
       "mtu": 1280,
       "auto_route": true,
@@ -69,14 +69,14 @@
     {
       "type": "hysteria2",
       "tag": "hy2",
-      "server": "example.invalid",
-      "server_port": 1,
-      "password": "example",
+      "server": "203.0.113.1",
+      "server_port": 2080,
+      "password": "HY2PASS",
       "up_mbps": 500,
       "down_mbps": 500,
       "tls": {
         "enabled": true,
-        "server_name": "example.invalid",
+        "server_name": "obhod.fast",
         "alpn": [
           "h3"
         ],
@@ -84,16 +84,16 @@
       },
       "obfs": {
         "type": "salamander",
-        "password": "example"
+        "password": "OBFSPASS"
       }
     },
     {
       "type": "shadowsocks",
       "tag": "ss",
-      "server": "example.invalid",
-      "server_port": 2,
+      "server": "203.0.113.1",
+      "server_port": 8388,
       "method": "aes-256-gcm",
-      "password": "example",
+      "password": "SSPASS",
       "udp_over_tcp": {
         "enabled": true
       }
@@ -105,8 +105,8 @@
         "hy2",
         "ss"
       ],
-      "url": "https://www.gstatic.com/generate_204",
-      "interval": "3m",
+      "url": "https://1.1.1.1/cdn-cgi/trace",
+      "interval": "2m",
       "tolerance": 80,
       "idle_timeout": "5m",
       "interrupt_exist_connections": false
@@ -121,8 +121,12 @@
     "default_domain_resolver": "doh",
     "rules": [
       {
+        "port": 53,
+        "action": "hijack-dns"
+      },
+      {
         "action": "sniff",
-        "timeout": "150ms"
+        "timeout": "300ms"
       },
       {
         "protocol": "dns",
@@ -162,7 +166,9 @@
       {
         "ip_cidr": [
           "87.240.128.0/18",
-          "95.213.0.0/18"
+          "95.213.0.0/18",
+          "93.186.224.0/20",
+          "90.156.232.0/21"
         ],
         "outbound": "direct"
       },

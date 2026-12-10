@@ -61,7 +61,7 @@ object ObhodImport {
             hy2Port = if (hy2Password != null) json.optInt("hp", 2080) else null,
             hy2Password = hy2Password,
             hy2Obfs = json.optString("ho").ifEmpty { null },
-            hy2Sni = json.optString("hs").ifEmpty { "example.invalid" },
+            hy2Sni = json.optString("hs").ifEmpty { "obhod.fast" },
             ssPort = if (ssPassword != null) json.optInt("sp", 8388) else null,
             ssPassword = ssPassword,
             ssMethod = json.optString("sm").ifEmpty { "aes-256-gcm" },
@@ -70,7 +70,7 @@ object ObhodImport {
 
     fun buildConfig(context: Context, server: Server): String {
         val templateText = context.assets.open("obhod/template.json").bufferedReader().use { it.readText() }
-        val templateHost = "example.invalid"
+        val templateHost = "203.0.113.1"
         val config = JSONObject(templateText)
         val outbounds = config.getJSONArray("outbounds")
         val kept = JSONArray()

@@ -11,9 +11,11 @@ PKG=$STAGE/obhod-vps_${VER}_amd64
 mkdir -p "$PKG/DEBIAN" "$PKG/opt/obhod-vps/lib" "$PKG/usr/bin" "$PKG/usr/share/applications" \
          "$PKG/usr/share/icons/hicolor/256x256/apps"
 
-install -m 644 obhod_app.py obhod_core.py obhod_linux.py obhod_gui.py obhod_provision.py obhod-icon.png \
+install -m 644 obhod_app.py obhod_core.py obhod_linux.py obhod_gui.py obhod_provision.py obhod_icons.py obhod-icon.png \
     "$PKG/opt/obhod-vps/"
-install -m 644 server.json "$PKG/opt/obhod-vps/server.json"
+if [ -f server.json ]; then
+    install -m 644 server.json "$PKG/opt/obhod-vps/server.json"
+fi
 install -m 755 vendor/linux/sing-box "$PKG/opt/obhod-vps/sing-box"
 cp -r "$SITE/customtkinter" "$SITE/darkdetect" "$PKG/opt/obhod-vps/lib/"
 find "$PKG/opt/obhod-vps" -name __pycache__ -prune -exec rm -rf {} +
