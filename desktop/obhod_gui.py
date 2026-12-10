@@ -8,11 +8,25 @@ import sys
 import threading
 import time
 from pathlib import Path
+import tkinter as tk
 from tkinter import filedialog, messagebox
 from types import SimpleNamespace
 
 import obhod_core as core
 import obhod_icons as app_icons
+
+
+def _play_connect_sound() -> None:
+    """Play bundled connect.wav asynchronously on Windows."""
+    if sys.platform != "win32":
+        return
+    try:
+        import winsound
+        wav = core.resource_dir() / "connect.wav"
+        if wav.is_file():
+            winsound.PlaySound(str(wav), winsound.SND_FILENAME | winsound.SND_ASYNC)
+    except Exception:
+        pass
 
 BG = "#0d1017"
 PANEL = "#151b26"
@@ -29,6 +43,52 @@ PRIVACY_DIM = "#302147"
 OFF = "#4a5568"
 DANGER = "#f07070"
 WARN = "#f2c94c"
+
+
+def install_clipboard_fix(root) -> None:
+    """Ctrl+C/V/X/A в русской раскладке.
+
+    Tk вешает <<Paste>> на латинскую "v"; при включённой кириллице приходит
+    keysym Cyrillic_em, и вставка молча не срабатывает.
+    """
+    paste = {"Cyrillic_em", "Cyrillic_EM"}
+    copy = {"Cyrillic_es", "Cyrillic_ES"}
+    cut = {"Cyrillic_che", "Cyrillic_CHE"}
+    select_all = {"Cyrillic_ef", "Cyrillic_EF"}
+
+    def inner(widget):
+        for attr in ("_entry", "_textbox"):
+            found = getattr(widget, attr, None)
+            if found is not None:
+                return found
+        if isinstance(widget, (tk.Entry, tk.Text)):
+            return widget
+        return None
+
+    def on_key(event):
+        keysym = event.keysym
+        target = inner(event.widget)
+        if target is None:
+            return None
+        if keysym in paste:
+            target.event_generate("<<Paste>>")
+            return "break"
+        if keysym in copy:
+            target.event_generate("<<Copy>>")
+            return "break"
+        if keysym in cut:
+            target.event_generate("<<Cut>>")
+            return "break"
+        if keysym in select_all:
+            if isinstance(target, tk.Text):
+                target.tag_add("sel", "1.0", "end-1c")
+            else:
+                target.selection_range(0, "end")
+                target.icursor("end")
+            return "break"
+        return None
+
+    root.bind_all("<Control-Key>", on_key, add="+")
 
 
 def run_gui() -> None:
@@ -312,6 +372,8 @@ def run_gui() -> None:
         want_on = bool(switch.get())
         wanted_on["v"] = want_on
         reconnect["n"] = 0
+        if want_on:
+            _play_connect_sound()
 
         def work() -> None:
             ui(set_busy, True)

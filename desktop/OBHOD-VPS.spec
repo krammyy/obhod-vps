@@ -5,11 +5,15 @@ from PyInstaller.utils.hooks import collect_all
 block_cipher = None
 root = Path(SPECPATH)
 vendor_sb = root / "vendor" / "sing-box.exe"
+import re as _re
+_version = _re.search(r'APP_VERSION = "([^"]+)"', (root / "obhod_core.py").read_text(encoding="utf-8")).group(1)
 
 ctk_datas, ctk_binaries, ctk_hiddenimports = collect_all("customtkinter")
 qr_datas, qr_binaries, qr_hiddenimports = collect_all("qrcode")
 
 bundle = ctk_datas + qr_datas + [(str(root / "obhod.ico"), ".")]
+if (root / "connect.wav").is_file():
+    bundle.append((str(root / "connect.wav"), "."))
 if (root / "server.json").is_file():
     bundle.append((str(root / "server.json"), "."))
 else:
@@ -40,7 +44,7 @@ exe = EXE(
     a.zipfiles,
     a.datas,
     [],
-    name="OBHOD-VPS-v2.6.1",
+    name=f"OBHOD-VPS-v{_version}",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

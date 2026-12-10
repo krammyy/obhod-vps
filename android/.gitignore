@@ -20,3 +20,4 @@ local.properties
 
 !app/libs/
 !app/libs/libbox.aar
+/app/src/main/assets/obhod/server-default.json
