@@ -1,0 +1,408 @@
+# -*- coding: utf-8 -*-
+"""Import standard VPN links into OBHOD server records (no network in parse_profiles)."""
+from __future__ import annotations
+
+import base64
+import json
+import platform
+import re
+import socket
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+from urllib.parse import parse_qsl, unquote, urlsplit
+
+import obhod_core as core
+
+MAX_PROFILE_BYTES = 2 * 1024 * 1024
+_MAX_PROFILES = 2000
+_MAX_LINK_LENGTH = 16 * 1024
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_BAD_ESCAPE = re.compile(r"%(?![0-9a-fA-F]{2})")
+_COMMON_TLS = {"sni", "alpn", "insecure", "allowInsecure"}
+_V2RAY = _COMMON_TLS | {
+    "type", "security", "fp", "pbk", "sid", "spx", "headerType",
+    "host", "path", "packetEncoding", "serviceName", "mode",
+}
+_ZERO_UUID = "00000000-0000-0000-0000-000000000000"
+
+
+def unwrap_profile_link(text: str) -> str:
+    """Strip one plain INCY add/import wrapper; leave its inner URL untouched."""
+    text = text.strip().removeprefix("\ufeff").strip()
+    for prefix in ("incy://add/", "incy://import/"):
+        if text.lower().startswith(prefix):
+            return text[len(prefix):]
+    return text
+
+
+def _base64_text(text: str) -> str:
+    return base64.b64decode(text + "=" * (-len(text) % 4), altchars=b"-_", validate=True).decode("utf-8-sig")
+
+
+def _unquote(text: str) -> str:
+    return unquote(text, encoding="utf-8", errors="strict")
+
+
+def _params(query: str, allowed: set[str]) -> dict[str, str]:
+    pairs = parse_qsl(query, keep_blank_values=True, max_num_fields=40, errors="strict")
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("В ссылке есть повторяющиеся параметры")
+    if result.keys() - allowed:
+        raise ValueError("Ссылка содержит неподдерживаемые параметры")
+    return result
+
+
+def _tls(q: dict[str, str], host: str, security: str) -> dict:
+    # Never turn off certificate verification for an imported profile.
+    if any(q.get(key, "").lower() not in ("", "0", "false") for key in ("insecure", "allowInsecure")):
+        raise ValueError("Отключение проверки TLS не поддерживается")
+    tls = {"enabled": True, "server_name": q.get("sni") or host}
+    if q.get("alpn"):
+        tls["alpn"] = q["alpn"].split(",")
+    if q.get("fp") or security == "reality":
+        tls["utls"] = {"enabled": True, "fingerprint": q.get("fp") or "chrome"}
+    if security == "reality":
+        if not q.get("sni") or not q.get("pbk"):
+            raise ValueError("Reality требует SNI и публичный ключ")
+        tls["reality"] = {"enabled": True, "public_key": q["pbk"], "short_id": q.get("sid", "")}
+    return tls
+
+
+def _v2ray(q: dict[str, str], scheme: str, host: str, credential: str) -> dict:
+    transport = q.get("type", "tcp").lower()
+    if transport not in ("tcp", "raw", "ws", "grpc", "httpupgrade") or q.get("headerType", "none") not in ("none", ""):
+        raise ValueError("Поддерживаются только TCP, WebSocket, gRPC и HTTPUpgrade")
+    security = q.get("security", "tls" if scheme == "trojan" else "none").lower()
+    if security not in ({"tls", "reality"} if scheme == "trojan" else {"none", "tls", "reality"}):
+        raise ValueError("Неподдерживаемый режим защиты ссылки")
+    if security != "reality" and any(q.get(key) for key in ("pbk", "sid", "spx")):
+        raise ValueError("Параметры Reality требуют security=reality")
+    # Xray's optional spx (spider path on failed verification) isn't used by sing-box.
+    if security == "none" and any(q.get(key) for key in _COMMON_TLS | {"fp"}):
+        raise ValueError("Параметры TLS требуют TLS или Reality")
+    outbound: dict = {"uuid" if scheme == "vless" else "password": credential}
+    if security != "none":
+        outbound["tls"] = _tls(q, host, security)
+    if transport == "ws":
+        path = q.get("path") or "/"
+        ws: dict = {"type": "ws", "path": path}
+        if q.get("host"):
+            ws["headers"] = {"Host": q["host"]}
+        outbound["transport"] = ws
+    elif transport == "grpc":
+        svc = (q.get("serviceName") or q.get("path") or "").lstrip("/")
+        if not svc:
+            raise ValueError("gRPC требует параметр serviceName")
+        outbound["transport"] = {"type": "grpc", "service_name": svc}
+    elif transport == "httpupgrade":
+        path = q.get("path") or "/"
+        hu: dict = {"type": "httpupgrade", "path": path}
+        if q.get("host"):
+            hu["host"] = q["host"]
+        outbound["transport"] = hu
+    elif q.get("host") or q.get("path") or q.get("serviceName"):
+        raise ValueError("Host/path/serviceName поддерживаются только для WS, gRPC или HTTPUpgrade")
+    if scheme == "vless":
+        if q.get("encryption", "none") != "none":
+            raise ValueError("VLESS Encryption не поддерживается")
+        if q.get("flow"):
+            outbound["flow"] = q["flow"]
+    return outbound
+
+
+def _parse_vmess(text: str) -> dict:
+    payload_b64 = text[len("vmess://"):].strip()
+    try:
+        data = json.loads(_base64_text(payload_b64))
+    except Exception:
+        raise ValueError("Некорректная ссылка VMess") from None
+    if not isinstance(data, dict):
+        raise ValueError("Некорректная ссылка VMess")
+    host = str(data.get("add") or "").strip()
+    try:
+        port = int(data.get("port") or 0)
+    except (TypeError, ValueError):
+        raise ValueError("Некорректный порт VMess") from None
+    if not host or not (core._is_ip(host) or core._DOMAIN_RE.fullmatch(host.lower())) or not 1 <= port <= 65535:
+        raise ValueError("Некорректный адрес или порт VMess")
+    uid = str(data.get("id") or "").strip()
+    sec = str(data.get("scy") or data.get("security") or "auto").strip().lower()
+    try:
+        aid = int(data.get("aid") or 0)
+    except (TypeError, ValueError):
+        aid = 0
+    outbound: dict = {
+        "type": "vmess",
+        "server": host,
+        "server_port": port,
+        "uuid": uid,
+        "security": sec,
+        "alter_id": aid,
+    }
+    net_type = str(data.get("net") or "tcp").strip().lower()
+    if net_type == "ws":
+        ws: dict = {"type": "ws", "path": str(data.get("path") or "/")}
+        if data.get("host"):
+            ws["headers"] = {"Host": str(data["host"]).strip()}
+        outbound["transport"] = ws
+    elif net_type == "grpc":
+        svc = str(data.get("path") or "").lstrip("/")
+        if svc:
+            outbound["transport"] = {"type": "grpc", "service_name": svc}
+    elif net_type == "httpupgrade":
+        hu: dict = {"type": "httpupgrade", "path": str(data.get("path") or "/")}
+        if data.get("host"):
+            hu["host"] = str(data["host"]).strip()
+        outbound["transport"] = hu
+    elif net_type not in ("tcp", "raw", ""):
+        raise ValueError("Неподдерживаемый транспорт VMess")
+    if str(data.get("tls") or "").lower() == "tls":
+        q = {}
+        if data.get("sni"):
+            q["sni"] = str(data["sni"]).strip()
+        elif data.get("host"):
+            q["sni"] = str(data["host"]).strip()
+        if data.get("alpn"):
+            q["alpn"] = str(data["alpn"]).strip()
+        if data.get("fp"):
+            q["fp"] = str(data["fp"]).strip()
+        outbound["tls"] = _tls(q, host, "tls")
+    name = str(data.get("ps") or host).strip() or host
+    return core.validate_server({
+        "id": core.new_server_id(),
+        "name": name,
+        "host": host,
+        "added": time.strftime("%Y-%m-%d"),
+        "outbound": outbound,
+    })
+
+
+def _parse_link(text: str) -> dict:
+    text = unwrap_profile_link(text)
+    if len(text) > _MAX_LINK_LENGTH or _CONTROL.search(text) or _BAD_ESCAPE.search(text):
+        raise ValueError("Некорректный формат ссылки")
+    if text.lower().startswith("vmess://"):
+        return _parse_vmess(text)
+    try:
+        url = urlsplit(text)
+        host, port = url.hostname, url.port
+    except ValueError:
+        raise ValueError("Некорректный адрес или порт в ссылке") from None
+    scheme = {"hy2": "hysteria2", "ss": "shadowsocks", "wg": "wireguard"}.get(url.scheme.lower(), url.scheme.lower())
+    if scheme not in core.PROFILE_PROTOCOL_LABELS:
+        raise ValueError("Неподдерживаемый формат VPN-ссылки")
+    userinfo, at, authority = url.netloc.rpartition("@")
+    if not host or not at or not userinfo or "@" in userinfo or url.path not in ("", "/"):
+        raise ValueError("Некорректный адрес или учётные данные в ссылке")
+    if port is None:
+        if scheme not in ("hysteria2", "tuic") or authority.endswith(":"):
+            raise ValueError("В ссылке отсутствует порт")
+        port = 443
+    if not (core._is_ip(host) or core._DOMAIN_RE.fullmatch(host)):
+        raise ValueError("Некорректное имя сервера в ссылке")
+    outbound: dict
+    if scheme in ("vless", "trojan"):
+        q = _params(url.query, _V2RAY | ({"encryption", "flow"} if scheme == "vless" else set()))
+        outbound = _v2ray(q, scheme, host, _unquote(userinfo))
+    elif scheme == "hysteria2":
+        q = _params(url.query, _COMMON_TLS | {"obfs", "obfs-password"})
+        outbound = {"password": _unquote(userinfo), "tls": _tls(q, host, "tls")}
+        if q.get("obfs") or q.get("obfs-password"):
+            outbound["obfs"] = {"type": q.get("obfs"), "password": q.get("obfs-password")}
+    elif scheme == "tuic":
+        q = _params(url.query, _COMMON_TLS | {"congestion_control", "udp_relay_mode", "disable_sni"})
+        uid, sep, pwd = userinfo.partition(":")
+        outbound = {
+            "uuid": _unquote(uid),
+            "tls": _tls(q, host, "tls"),
+        }
+        if sep and pwd:
+            outbound["password"] = _unquote(pwd)
+        if q.get("congestion_control"):
+            outbound["congestion_control"] = q["congestion_control"].lower()
+        if q.get("udp_relay_mode"):
+            outbound["udp_relay_mode"] = q["udp_relay_mode"].lower()
+    elif scheme == "wireguard":
+        q = _params(url.query, {"publickey", "presharedkey", "address", "mtu", "reserved"})
+        addrs = [a.strip() for a in (q.get("address") or "10.0.0.2/32").split(",") if a.strip()]
+        outbound = {
+            "private_key": _unquote(userinfo),
+            "peer_public_key": q.get("publickey", ""),
+            "local_address": addrs,
+        }
+        if q.get("presharedkey"):
+            outbound["pre_shared_key"] = q["presharedkey"]
+        if q.get("mtu"):
+            outbound["mtu"] = int(q["mtu"])
+        if q.get("reserved"):
+            try:
+                outbound["reserved"] = [int(x.strip()) for x in q["reserved"].split(",")]
+            except ValueError:
+                raise ValueError("Некорректный reserved WireGuard") from None
+    else:
+        _params(url.query, set())  # No SIP003 plugins or dial overrides.
+        if ":" in userinfo:
+            method, password = map(_unquote, userinfo.split(":", 1))
+        else:
+            method, sep, password = _base64_text(_unquote(userinfo)).partition(":")
+            if not sep or method.startswith("2022-"):
+                raise ValueError("Некорректные данные Shadowsocks SIP002")
+        outbound = {"method": method, "password": password}
+    outbound.update(type=scheme, server=host, server_port=port)
+    return core.validate_server({"id": core.new_server_id(), "name": _unquote(url.fragment) or host,
+                                 "host": host, "added": time.strftime("%Y-%m-%d"), "outbound": outbound})
+
+
+def _is_notice_server(server: dict) -> bool:
+    ob = server.get("outbound") or {}
+    return (
+        ob.get("server") in ("0.0.0.0", "127.0.0.1")
+        and ob.get("server_port") == 1
+        and ob.get("uuid") == _ZERO_UUID
+    )
+
+
+def parse_profiles(text: str) -> list[dict]:
+    """Read VPN URI lines or a single base64-encoded UTF-8 list. Never fetch URLs."""
+    if len(text) > MAX_PROFILE_BYTES or len(text.encode("utf-8", errors="replace")) > MAX_PROFILE_BYTES:
+        raise ValueError("Список VPN превышает допустимый размер")
+    text = text.strip().removeprefix("\ufeff").strip()
+    if "://" not in text and text:
+        try:
+            text = _base64_text("".join(text.split()))
+        except ValueError:
+            raise ValueError("Ожидаются VPN-ссылки или список ссылок в base64") from None
+    servers = []
+    notices = []
+    first_error = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            parsed = _parse_link(line)
+            if _is_notice_server(parsed):
+                notices.append(parsed.get("name", ""))
+            else:
+                servers.append(parsed)
+        except UnicodeError:
+            first_error = first_error or "Некорректная кодировка VPN-ссылки"
+        except ValueError as exc:
+            # Parser errors are written without including input URLs or credentials.
+            first_error = first_error or str(exc)
+        if len(servers) > _MAX_PROFILES:
+            raise ValueError("Слишком много VPN-профилей в списке")
+    if not servers:
+        if notices:
+            msg = " ".join(n.strip() for n in notices if n.strip())[:320]
+            raise ValueError(f"Подписка вернула уведомление: {msg}")
+        raise ValueError(first_error or "Список не содержит поддерживаемых VPN-ссылок")
+    return servers
+
+
+def _device_hwid() -> str:
+    """Stable device identifier for HWID-based VPN subscriptions."""
+    if sys.platform == "win32":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography") as key:
+                value, _ = winreg.QueryValueEx(key, "MachineGuid")
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+        except OSError:
+            pass
+    return f"obhod-{uuid.getnode():012x}"
+
+
+def _subscription_headers() -> dict[str, str]:
+    os_name = "Windows" if sys.platform == "win32" else platform.system() or "Desktop"
+    os_ver = platform.version() or platform.release() or "10.0"
+    model = re.sub(r"[^\x20-\x7e]", "", socket.gethostname() or "PC")[:64] or "PC"
+    return {
+        "User-Agent": f"{core.APP_NAME}/{core.APP_VERSION}",
+        "Accept": "text/plain, application/octet-stream, */*",
+        "x-hwid": _device_hwid(),
+        "x-device-os": os_name,
+        "x-ver-os": os_ver[:64],
+        "x-device-model": model,
+    }
+
+
+def _https_url(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+        if (len(url) <= _MAX_LINK_LENGTH and url.isascii() and not any(ch.isspace() for ch in url)
+                and not _CONTROL.search(url) and not _BAD_ESCAPE.search(url)
+                and "\\" not in url and "#" not in url and parts.scheme == "https"
+                and parts.hostname and "@" not in parts.netloc and not parts.netloc.endswith(":")
+                and (parts.port is None or 1 <= parts.port <= 65535)):
+            return url
+    except ValueError:
+        pass
+    raise ValueError("Ожидается HTTPS-адрес подписки без логина, пароля и фрагмента")
+
+
+class _HTTPSRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return super().redirect_request(req, fp, code, msg, headers, _https_url(newurl))
+
+
+def _parse_userinfo_header(value: str) -> dict:
+    meta: dict = {}
+    for part in str(value or "").split(";"):
+        k, sep, v = part.strip().partition("=")
+        if not sep:
+            continue
+        k = k.strip().lower()
+        if k in ("upload", "download", "total", "expire"):
+            try:
+                meta[k] = int(v.strip())
+            except ValueError:
+                pass
+    return meta
+
+
+def fetch_subscription(url: str) -> tuple[list[dict], dict]:
+    """Fetch HTTPS subscription and return (servers, metadata_dict)."""
+    url = _https_url(unwrap_profile_link(url))
+    request = urllib.request.Request(url, headers=_subscription_headers())
+    opener = urllib.request.build_opener(_HTTPSRedirects())
+    meta: dict = {}
+    try:
+        with opener.open(request, timeout=15) as response:
+            headers = getattr(response, "headers", None)
+            if headers is not None:
+                ui = headers.get("Subscription-Userinfo") or headers.get("subscription-userinfo")
+                if ui:
+                    meta.update(_parse_userinfo_header(ui))
+                title = headers.get("Profile-Title") or headers.get("profile-title")
+                if title:
+                    title = str(title).strip()
+                    if title.lower().startswith("base64:"):
+                        try:
+                            title = _base64_text(title[7:].strip())
+                        except Exception:
+                            pass
+                    meta["title"] = title[:64]
+            body = response.read(MAX_PROFILE_BYTES + 1)
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, urllib.error.HTTPError):
+            raise ValueError(f"Не удалось загрузить подписку (HTTP {exc.code})") from None
+        raise ValueError("Не удалось загрузить подписку по HTTPS") from None
+    if len(body) > MAX_PROFILE_BYTES:
+        raise ValueError("Подписка превышает допустимый размер")
+    try:
+        text = body.decode("utf-8-sig")
+    except UnicodeError:
+        raise ValueError("Подписка должна быть в кодировке UTF-8") from None
+    return parse_profiles(text), meta
+
+
+def fetch_profiles(url: str) -> list[dict]:
+    """Fetch one HTTPS subscription with HWID headers, normal TLS checks and bounded input."""
+    servers, _ = fetch_subscription(url)
+    return servers

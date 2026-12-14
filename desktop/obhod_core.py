@@ -9,18 +9,21 @@ from __future__ import annotations
 
 import base64
 import copy
+import http.client
 import ipaddress
 import json
 import re
 import secrets
 import socket
+import ssl
 import sys
 import time
 import urllib.request
 from pathlib import Path
+from typing import TypeGuard
 
 APP_NAME = "OBHOD"
-APP_VERSION = "2.6.5"
+APP_VERSION = "3.0.0"
 DEVELOPER = "krammy"
 BUNDLED_SERVER_FILE = "server.json"
 TUN_NAME = "obh"
@@ -28,17 +31,43 @@ TUN_ADDR = "198.18.0.1"
 TUN_IPV6_ADDR = "fdfe:dcba:9876::1/126"
 LINK_SCHEME = "obhod://add?d="
 
-VALID_MODES = ("work", "home", "privacy")
-MODE_NAMES = {"work": "Работа", "home": "Дом", "privacy": "Приватность"}
+VALID_MODES = ("vpn", "vpn_minus", "vpn_plus")
+_LEGACY_MODE_MAP = {"home": "vpn", "privacy": "vpn", "work": "vpn_minus"}
+MODE_NAMES = {"vpn": "VPN", "vpn_minus": "VPN-", "vpn_plus": "VPN+"}
 MODE_HINTS = {
-    "work": "Офис и мессенджеры — локально · сайты — через VPS",
-    "home": "Интернет через VPS · домашняя сеть остаётся локальной",
-    "privacy": "Личный VPS · DNS/WebRTC/геолокация защищены · IPv6 закрыт",
+    "vpn": "Весь трафик идёт через VPN · локальная сеть остаётся доступной",
+    "vpn_minus": "Весь трафик через VPN, кроме приложений и адресов из списка «VPN-»",
+    "vpn_plus": "Интернет напрямую · через VPN идут только приложения и адреса из списка «VPN+»",
 }
 TRANSPORTS = {
     "auto": "Авто (Hysteria2 + Shadowsocks)",
     "hy2": "Только Hysteria2 (UDP)",
     "ss": "Только Shadowsocks (TCP)",
+}
+PROFILE_PROTOCOL_LABELS = {
+    "vless": "VLESS",
+    "trojan": "Trojan",
+    "hysteria2": "Hysteria2",
+    "shadowsocks": "Shadowsocks",
+    "vmess": "VMess",
+    "tuic": "TUIC",
+    "wireguard": "WireGuard",
+}
+_PROFILE_TAG = "profile"
+_PROFILE_PROTOCOL_FIELDS = {
+    "vless": {"uuid", "flow", "tls", "transport"},
+    "trojan": {"password", "tls", "transport"},
+    "hysteria2": {"password", "tls", "obfs"},
+    "shadowsocks": {"password", "method"},
+    "vmess": {"uuid", "security", "alter_id", "tls", "transport"},
+    "tuic": {"uuid", "password", "congestion_control", "udp_relay_mode", "tls"},
+    "wireguard": {"private_key", "peer_public_key", "pre_shared_key", "local_address", "reserved", "mtu"},
+}
+_VMESS_SECURITIES = {"auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305"}
+_TUIC_CONGESTION = {"cubic", "new_reno", "bbr"}
+_SS_METHODS = {
+    "aes-128-gcm", "aes-192-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305",
+    "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
 }
 
 # VK blocks accounts that come from datacenter exit IPs, so its traffic has to
@@ -51,8 +80,7 @@ DEFAULT_LISTS: dict[str, list[str]] = {
         "vkuserlive.net", "vkvideo.ru", "vkmessenger.com", "vk-apps.com",
         "vkforms.ru", "mvk.com",
     ],
-    # VK/OK and Mail.ru ranges. The app cannot sniff the hostname (see
-    # build_config), so routing for these domains is done by IP.
+    # VK/OK and Mail.ru ranges (safety net when SNI is not available in time).
     "always_direct_cidr": [
         "87.240.128.0/18", "95.213.0.0/18", "93.186.224.0/20", "90.156.232.0/21",
     ],
@@ -62,12 +90,11 @@ DEFAULT_LISTS: dict[str, list[str]] = {
         "discordapp.net", "discordcdn.com", "discord.gift", "telegram.org",
         "t.me", "telegram.me", "cdn-telegram.org",
     ],
-    # Optional IP ranges that go direct only in Work mode.
-    "work_direct_cidr": [],
-    # Always through the VPS, even when a direct list above matches.
+    # Always through the VPS/VPN (used in VPN+ mode).
     "proxy_domains": [],
-    # Applications (process names) that always go through the VPS, whatever the
-    # domain lists say. Windows: chrome.exe, Linux: chrome.
+    # IP/CIDR subnets that go through VPN in VPN+ mode (e.g. office 192.168.2.0/24).
+    "proxy_cidr": [],
+    # Applications (process names) that go through VPN in VPN+ mode.
     "proxy_apps": [],
     # Applications that always go through the provider, e.g. a bank client.
     "direct_apps": [],
@@ -76,51 +103,66 @@ DEFAULT_LISTS: dict[str, list[str]] = {
 }
 
 LIST_TITLES = {
-    "always_direct_domains": "Напрямую всегда",
+    "always_direct_domains": "Адреса в обход VPN (VPN-)",
     "work_direct_domains": "Напрямую в «Работе»",
-    "work_direct_cidr": "Подсети в «Работе»",
-    "proxy_domains": "Всегда через VPS",
-    "proxy_apps": "Приложения через VPS",
-    "direct_apps": "Приложения напрямую",
-    "always_direct_cidr": "Подсети напрямую",
+    "proxy_domains": "Адреса через VPN (VPN+)",
+    "proxy_cidr": "Подсети через VPN (VPN+)",
+    "proxy_apps": "Приложения через VPN (VPN+)",
+    "direct_apps": "Приложения в обход VPN (VPN-)",
+    "always_direct_cidr": "Подсети в обход VPN (VPN-)",
     "route_exclude": "Мимо туннеля",
 }
 LIST_TABS = {
     "always_direct_domains": "Напрямую",
     "work_direct_domains": "Работа",
-    "work_direct_cidr": "Работа (IP)",
     "proxy_domains": "Через VPS",
+    "proxy_cidr": "Подсети VPN+",
     "proxy_apps": "Приложения",
     "direct_apps": "Прил. мимо",
     "always_direct_cidr": "Подсети",
     "route_exclude": "Мимо TUN",
 }
 LIST_HINTS = {
-    "always_direct_domains": "Домены (с поддоменами), которые во всех режимах идут через ваш провайдер, "
-                             "а DNS для них спрашивается у локального резолвера. По умолчанию — VK.",
-    "work_direct_domains": "Домены, которые идут напрямую только в режиме «Работа». "
-                           "По умолчанию — Discord и Telegram.",
-    "work_direct_cidr": "IP-подсети (CIDR), которые идут напрямую только в режиме «Работа». "
-                        "По умолчанию — диапазоны Telegram: его домены без разбора SNI "
-                        "сопоставить нельзя, а подсети работают всегда.",
-    "proxy_domains": "Домены, которые всегда идут через VPS. Приоритет выше, чем у списков «напрямую».",
-    "proxy_apps": "Приложения, которые всегда идут через VPS, даже если их домен есть в списках «напрямую». "
-                  "Пишите имя процесса: chrome.exe в Windows, chrome в Linux. Полный путь можно вставить — "
-                  "останется только имя файла.",
-    "direct_apps": "Приложения, которые всегда идут через вашего провайдера, например банковский клиент. "
-                   "Список сильнее «Приложений через VPS»: если процесс указан в обоих, он пойдёт напрямую.",
-    "always_direct_cidr": "IP-подсети (CIDR), которые во всех режимах идут напрямую, "
-                          "например 87.240.128.0/18.",
-    "route_exclude": "Подсети, которые туннель вообще не перехватывает: локальная сеть, "
-                     "корпоративный VPN, Radmin (26.0.0.0/8).",
+    "always_direct_domains": "Домены, IP или подсети (по одному в строке), которые в режиме «VPN-» идут напрямую в обход VPN.",
+    "work_direct_domains": "Домены, которые идут напрямую только в режиме «Работа».",
+    "proxy_domains": "Домены, IP или подсети (например corp.example.com, 10.20.0.0/16), которые в режиме «VPN+» идут через VPN.",
+    "proxy_cidr": "IP или подсети (CIDR), которые в режиме «VPN+» идут через VPN.",
+    "proxy_apps": "Приложения (например mstsc.exe, chrome.exe), которые в режиме «VPN+» идут через VPN.",
+    "direct_apps": "Приложения (например telegram.exe, банковский клиент), которые в режиме «VPN-» идут напрямую в обход VPN.",
+    "always_direct_cidr": "IP-подсети (CIDR), которые в режиме «VPN-» идут напрямую.",
+    "route_exclude": "Подсети, которые туннель вообще не перехватывает: локальная сеть, корпоративный VPN, Radmin.",
 }
 DOMAIN_LISTS = ("always_direct_domains", "work_direct_domains", "proxy_domains")
-CIDR_LISTS = ("always_direct_cidr", "work_direct_cidr", "route_exclude")
+CIDR_LISTS = ("always_direct_cidr", "proxy_cidr", "route_exclude")
 APP_LISTS = ("proxy_apps", "direct_apps")
 
-# Auto picks the fastest live transport (Hysteria2 over QUIC/UDP first,
-# falling back to Shadowsocks TCP if UDP is blocked on the current network).
-DEFAULT_OPTIONS = {"transport": "auto", "doh_server": "1.1.1.1", "mtu": 1400}
+SERVER_SELECTION_MODES = {
+    "manual": "Ручной выбор",
+    "auto_fastest": "Авто (лучший пинг)",
+    "failover": "Резерв (по приоритету)",
+}
+
+DEFAULT_OPTIONS = {
+    "transport": "auto",
+    "doh_server": "1.1.1.1",
+    "mtu": 1400,
+    "kill_switch": False,
+    "autostart": False,
+    "log_enabled": True,
+    "log_level": "standard",
+    "log_dir": "",
+    "server_selection": "manual",
+    "failover_threshold": 3,
+    "failover_cooldown_sec": 60,
+    "auto_return": True,
+    "auto_update": True,
+    "theme": "dark",
+}
+LOG_LEVELS = {
+    "minimal": "Базовый (ошибки и подключения)",
+    "standard": "Стандартный (события + диагностика)",
+    "diagnostic": "Диагностика (подробный + debug ядра)",
+}
 
 _DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)*[a-z0-9-]{1,63}$")
 _PROCESS_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
@@ -141,12 +183,23 @@ def set_log_sink(sink) -> None:
 
 
 def emit_log(message: object, level: str = "INFO") -> None:
-    """Send a status line to the GUI without coupling core code to Tk."""
+    """Send a status line to the GUI and optional diagnostic file logger."""
+    lvl = str(level).upper()
+    clean = str(message).replace("\r", " ").strip()
+    if plat is not None and clean:
+        try:
+            import obhod_log
+            opts = get_options()
+            if opts.get("log_enabled", True):
+                log_dir = obhod_log.resolve_log_dir(opts.get("log_dir", ""), plat.app_dir())
+                obhod_log.write_entry(log_dir, lvl, clean, mode=opts.get("log_level", "standard"), enabled=True)
+        except Exception:
+            pass
     sink = _LOG_SINK
     if sink is None:
         return
     try:
-        sink(str(level).upper(), str(message).replace("\r", " ").strip())
+        sink(lvl, clean)
     except Exception:
         pass
 
@@ -178,11 +231,16 @@ def settings_path() -> Path:
     return plat.app_dir() / "settings.json"
 
 
+def normalize_mode(mode: str | None) -> str:
+    m = _LEGACY_MODE_MAP.get(str(mode or ""), str(mode or ""))
+    return m if m in VALID_MODES else "vpn_minus"
+
+
 def load_settings() -> dict:
     data = _read_json(settings_path(), {})
     if not isinstance(data, dict):
         data = {}
-    data.setdefault("mode", "work")
+    data["mode"] = normalize_mode(data.get("mode"))
     return data
 
 
@@ -191,13 +249,12 @@ def save_settings(data: dict) -> None:
 
 
 def get_mode() -> str:
-    mode = load_settings().get("mode", "work")
-    return mode if mode in VALID_MODES else "work"
+    return normalize_mode(load_settings().get("mode"))
 
 
 def set_mode(mode: str) -> None:
     data = load_settings()
-    data["mode"] = mode if mode in VALID_MODES else "work"
+    data["mode"] = normalize_mode(mode)
     save_settings(data)
 
 
@@ -218,11 +275,31 @@ def get_options() -> dict:
             result[key] = stored[key]
     if result["transport"] not in TRANSPORTS:
         result["transport"] = "auto"
+    if result["log_level"] not in LOG_LEVELS:
+        result["log_level"] = "standard"
+    if result["server_selection"] not in SERVER_SELECTION_MODES:
+        result["server_selection"] = "manual"
+    result["kill_switch"] = bool(result["kill_switch"])
+    result["autostart"] = bool(result["autostart"])
+    result["log_enabled"] = bool(result["log_enabled"])
+    result["log_dir"] = str(result["log_dir"] or "").strip()
+    result["auto_return"] = bool(result.get("auto_return", True))
+    result["auto_update"] = bool(result.get("auto_update", True))
+    if result.get("theme") not in ("dark", "light", "graphite"):
+        result["theme"] = "dark"
+    try:
+        result["failover_threshold"] = max(1, min(10, int(result["failover_threshold"])))
+    except (TypeError, ValueError):
+        result["failover_threshold"] = 3
+    try:
+        result["failover_cooldown_sec"] = max(10, min(600, int(result["failover_cooldown_sec"])))
+    except (TypeError, ValueError):
+        result["failover_cooldown_sec"] = 60
     return result
 
 
 def _idna(value: str) -> str:
-    """Кириллический домен → punycode: в SNI и DNS уходит только ASCII."""
+    """Convert non-ASCII (e.g. Cyrillic) domains to punycode for SNI and DNS."""
     if not value or value.isascii():
         return value
     try:
@@ -236,7 +313,7 @@ def normalize_domain(raw: str) -> str:
     value = re.sub(r"^[a-z]+://", "", value)
     value = value.split("/", 1)[0].split(":", 1)[0]
     value = value.lstrip("*.").lstrip(".").rstrip(".")
-    return value
+    return _idna(value)
 
 
 def normalize_process(raw: str) -> str:
@@ -267,7 +344,7 @@ def parse_list(key: str, text: str) -> list[str]:
                 continue
         else:
             value = normalize_domain(raw)
-            if not _DOMAIN_RE.match(_idna(value)):
+            if not _DOMAIN_RE.match(value):
                 errors.append(raw)
                 continue
         if value not in items:
@@ -301,14 +378,20 @@ def save_lists_and_options(lists: dict[str, list[str]], options: dict,
     save_settings(data)
 
 
-def validate_options(transport: str, doh: str, mtu: str) -> dict:
+def validate_options(transport: str, doh: str, mtu: str, *,
+                     kill_switch: bool | None = None,
+                     autostart: bool | None = None,
+                     log_enabled: bool | None = None,
+                     log_level: str | None = None,
+                     log_dir: str | None = None,
+                     server_selection: str | None = None) -> dict:
     if transport not in TRANSPORTS:
         raise ValueError("Неизвестный транспорт")
     doh = doh.strip()
     try:
         ipaddress.ip_address(doh)
     except ValueError:
-        if not _DOMAIN_RE.match(_idna(doh.lower())):
+        if not _DOMAIN_RE.match(doh.lower()):
             raise ValueError("DNS-сервер: нужен IP или домен DoH, например 1.1.1.1")
     try:
         mtu_value = int(mtu)
@@ -316,14 +399,123 @@ def validate_options(transport: str, doh: str, mtu: str) -> dict:
         raise ValueError("MTU должен быть числом")
     if not 1200 <= mtu_value <= 1500:
         raise ValueError("MTU должен быть в диапазоне 1200–1500")
-    return {"transport": transport, "doh_server": doh, "mtu": mtu_value}
+    current = get_options() if plat is not None else dict(DEFAULT_OPTIONS)
+    lvl = current["log_level"] if log_level is None else log_level
+    if lvl not in LOG_LEVELS:
+        raise ValueError("Неизвестный уровень логирования")
+    sel = current.get("server_selection", "manual") if server_selection is None else server_selection
+    if sel not in SERVER_SELECTION_MODES:
+        raise ValueError("Неизвестный режим выбора сервера")
+    ldir = current["log_dir"] if log_dir is None else str(log_dir).strip()
+    if ldir and any(ord(ch) < 32 for ch in ldir):
+        raise ValueError("Некорректный путь для логов")
+    return {
+        "transport": transport,
+        "doh_server": doh,
+        "mtu": mtu_value,
+        "kill_switch": current["kill_switch"] if kill_switch is None else bool(kill_switch),
+        "autostart": current["autostart"] if autostart is None else bool(autostart),
+        "log_enabled": current["log_enabled"] if log_enabled is None else bool(log_enabled),
+        "log_level": lvl,
+        "log_dir": ldir,
+        "server_selection": sel,
+        "failover_threshold": current.get("failover_threshold", 3),
+        "failover_cooldown_sec": current.get("failover_cooldown_sec", 60),
+    }
 
 
 # ─── servers ──────────────────────────────────────────────────
 
 
 def servers_path() -> Path:
-    return plat.app_dir() / "servers.json"
+    return plat.app_dir() / ("obhod-profiles.json" if sys.platform == "win32" else "servers.json")
+
+
+def awg_path(server: dict) -> Path:
+    identifier = server.get("awg_id", "")
+    if not isinstance(identifier, str) or not re.fullmatch(r"[a-f0-9]{32}", identifier):
+        raise ValueError("Некорректный ID AmneziaWG-профиля")
+    return servers_path().parent / "obhod-amnezia" / f"{identifier}.conf"
+
+
+def native_protocol(server: dict | None) -> str:
+    server = server or {}
+    return "AmneziaWG" if "awg_id" in server else "OpenVPN" if "ovpn_id" in server else ""
+
+
+def native_path(server: dict) -> Path:
+    if "awg_id" in server:
+        return awg_path(server)
+    identifier = server.get("ovpn_id")
+    if not isinstance(identifier, str) or not re.fullmatch(r"[a-f0-9]{32}", identifier):
+        raise ValueError("Некорректный ID OpenVPN-профиля")
+    return servers_path().parent / "obhod-openvpn" / f"{identifier}.ovpn"
+
+
+def save_native_config(server: dict, text: str) -> None:
+    if "awg_id" in server:
+        from obhod_awg import validate_config
+        validate_config(text)
+    else:
+        from obhod_openvpn import validate_config
+        text = validate_config(text)
+    path = native_path(server)
+    path.parent.mkdir(exist_ok=True)
+    from tempfile import NamedTemporaryFile
+    temp = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=path.parent, delete=False) as stream:
+            temp = Path(stream.name)
+            stream.write(text)
+        temp.replace(path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def import_ovpn(path: Path, *, make_active: bool = False) -> dict:
+    from obhod_openvpn import MAX_CONFIG_BYTES
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_CONFIG_BYTES + 1)
+    if len(raw) > MAX_CONFIG_BYTES:
+        raise ValueError("Файл OpenVPN слишком большой")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeError:
+        raise ValueError("Нужен текстовый файл .ovpn") from None
+    record = {"name": path.stem, "host": "OpenVPN", "ovpn_id": secrets.token_hex(16),
+              "added": time.strftime("%Y-%m-%d")}
+    save_native_config(record, text)
+    try:
+        return add_server(record, make_active=make_active)
+    except Exception:
+        native_path(record).unlink(missing_ok=True)
+        raise
+
+
+def import_awg(path: Path, *, make_active: bool = False) -> dict:
+    import obhod_awg
+
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            raise ValueError("Файл AmneziaWG слишком большой")
+        text = raw.decode("utf-8-sig")
+    except UnicodeError:
+        raise ValueError("Нужен текстовый файл AmneziaWG .conf") from None
+    obhod_awg.validate_config(text)
+    record = {"name": path.stem, "host": "AmneziaWG", "awg_id": secrets.token_hex(16),
+              "added": time.strftime("%Y-%m-%d")}
+    destination = awg_path(record)
+    destination.parent.mkdir(exist_ok=True)
+    with destination.open("x", encoding="utf-8", newline="\n") as stream:
+        stream.write(text)
+    try:
+        return add_server(record, make_active=make_active)
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
 
 
 def new_server_id() -> str:
@@ -356,11 +548,171 @@ def server_from_outbounds(outbounds: list[dict], name: str) -> dict:
     return validate_server(server)
 
 
+def _profile_string(value: object, max_length: int) -> TypeGuard[str]:
+    return (isinstance(value, str) and bool(value) and len(value) <= max_length
+            and all(ord(ch) >= 32 and ord(ch) != 127 for ch in value))
+
+
+def _profile_fields(block: object, fields: set[str], label: str) -> dict:
+    if not isinstance(block, dict) or block.keys() - fields:
+        raise ValueError(f"VPN: неподдерживаемые параметры {label}")
+    return block
+
+
+def _validate_profile_tls(block: object, kind: str) -> None:
+    tls = _profile_fields(block, {"enabled", "server_name", "alpn", "utls", "reality"}, "TLS")
+    name = tls.get("server_name")
+    if (tls.get("enabled") is not True or not _profile_string(name, 253)
+            or not (_is_ip(name) or _DOMAIN_RE.fullmatch(name.lower()))):
+        raise ValueError("VPN: некорректный TLS или SNI")
+    if "alpn" in tls:
+        alpn = tls["alpn"]
+        if not isinstance(alpn, list) or not alpn or any(
+            not _profile_string(item, 255) or not item.isascii() or any(ch.isspace() for ch in item) for item in alpn
+        ):
+            raise ValueError("VPN: некорректный ALPN")
+    if "utls" in tls:
+        utls = _profile_fields(tls["utls"], {"enabled", "fingerprint"}, "uTLS")
+        if (kind == "hysteria2" or utls.get("enabled") is not True or utls.get("fingerprint") not in (
+            "chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized"
+        )):
+            raise ValueError("VPN: неподдерживаемый uTLS fingerprint")
+    if "reality" in tls:
+        reality = _profile_fields(tls["reality"], {"enabled", "public_key", "short_id"}, "Reality")
+        key, short_id = reality.get("public_key"), reality.get("short_id")
+        if ("utls" not in tls or reality.get("enabled") is not True or not isinstance(key, str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{43}", key) or not isinstance(short_id, str)
+                or not re.fullmatch(r"(?:[0-9a-fA-F]{2}){0,8}", short_id)):
+            raise ValueError("VPN: некорректные параметры Reality")
+
+
+def _validate_profile_outbound(block: object, host: str) -> dict:
+    kind = block.get("type") if isinstance(block, dict) else None
+    if not isinstance(kind, str) or kind not in _PROFILE_PROTOCOL_FIELDS:
+        raise ValueError("VPN: неподдерживаемый протокол")
+    outbound = _profile_fields(block, {"type", "server", "server_port"} | _PROFILE_PROTOCOL_FIELDS[kind], kind)
+    port = outbound.get("server_port")
+    if outbound.get("server") != host or type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("VPN: некорректный адрес или порт")
+    if "tls" in outbound or kind in ("trojan", "hysteria2", "tuic"):
+        _validate_profile_tls(outbound.get("tls"), kind)
+    if "transport" in outbound:
+        tr = outbound["transport"]
+        tr_type = tr.get("type") if isinstance(tr, dict) else None
+        if tr_type == "ws":
+            ws = _profile_fields(tr, {"type", "path", "headers"}, "WebSocket")
+            path = ws.get("path")
+            if not _profile_string(path, 4096) or not path.startswith("/"):
+                raise ValueError("VPN: некорректный путь WebSocket")
+            if "headers" in ws:
+                headers = _profile_fields(ws["headers"], {"Host"}, "заголовков WebSocket")
+                value = headers.get("Host")
+                if not _profile_string(value, 512) or not value.isascii() or any(ch.isspace() for ch in value):
+                    raise ValueError("VPN: некорректный заголовок Host")
+        elif tr_type == "grpc":
+            grpc = _profile_fields(tr, {"type", "service_name"}, "gRPC")
+            if not _profile_string(grpc.get("service_name"), 512):
+                raise ValueError("VPN: некорректный service_name gRPC")
+        elif tr_type == "httpupgrade":
+            hu = _profile_fields(tr, {"type", "host", "path", "headers"}, "HTTPUpgrade")
+            path = hu.get("path", "/")
+            if not _profile_string(path, 4096) or not path.startswith("/"):
+                raise ValueError("VPN: некорректный путь HTTPUpgrade")
+            if "host" in hu and (not _profile_string(hu["host"], 512) or not hu["host"].isascii()):
+                raise ValueError("VPN: некорректный host HTTPUpgrade")
+        else:
+            raise ValueError("VPN: неподдерживаемый транспорт")
+    if kind in ("vless", "vmess", "tuic"):
+        identity = outbound.get("uuid")
+        if not isinstance(identity, str) or not re.fullmatch(
+            r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", identity
+        ):
+            raise ValueError(f"VPN: некорректный UUID {kind.upper()}")
+        if kind == "vless":
+            flow = outbound.get("flow", "")
+            if flow not in ("", "xtls-rprx-vision") or (flow and ("transport" in outbound or "tls" not in outbound)):
+                raise ValueError("VPN: Vision требует TCP с TLS или Reality")
+        elif kind == "vmess":
+            sec = outbound.get("security", "auto")
+            if sec not in _VMESS_SECURITIES:
+                raise ValueError("VPN: неподдерживаемый шифр VMess")
+            aid = outbound.get("alter_id", 0)
+            if type(aid) is not int or not 0 <= aid <= 65535:
+                raise ValueError("VPN: некорректный alter_id VMess")
+        elif kind == "tuic":
+            if "password" in outbound and not _profile_string(outbound.get("password"), 4096):
+                raise ValueError("VPN: некорректный пароль TUIC")
+            cc = outbound.get("congestion_control", "cubic")
+            if cc not in _TUIC_CONGESTION:
+                raise ValueError("VPN: неподдерживаемый congestion_control TUIC")
+            urm = outbound.get("udp_relay_mode", "native")
+            if urm not in ("native", "quic"):
+                raise ValueError("VPN: неподдерживаемый udp_relay_mode TUIC")
+    elif kind == "wireguard":
+        for key_field in ("private_key", "peer_public_key"):
+            val = outbound.get(key_field)
+            if not isinstance(val, str) or not re.fullmatch(r"[A-Za-z0-9+/]{42,43}=?", val):
+                raise ValueError(f"VPN: некорректный ключ WireGuard ({key_field})")
+        if "pre_shared_key" in outbound:
+            psk = outbound["pre_shared_key"]
+            if not isinstance(psk, str) or not re.fullmatch(r"[A-Za-z0-9+/]{42,43}=?", psk):
+                raise ValueError("VPN: некорректный pre_shared_key WireGuard")
+        addrs = outbound.get("local_address")
+        if not isinstance(addrs, list) or not addrs:
+            raise ValueError("VPN: WireGuard требует local_address")
+        for addr in addrs:
+            try:
+                ipaddress.ip_interface(str(addr))
+            except ValueError:
+                raise ValueError("VPN: некорректный local_address WireGuard") from None
+        if "mtu" in outbound:
+            mtu = outbound["mtu"]
+            if type(mtu) is not int or not 576 <= mtu <= 9000:
+                raise ValueError("VPN: некорректный MTU WireGuard")
+        if "reserved" in outbound:
+            res = outbound["reserved"]
+            if not isinstance(res, list) or len(res) != 3 or any(type(x) is not int or not 0 <= x <= 255 for x in res):
+                raise ValueError("VPN: некорректный reserved WireGuard")
+    elif not _profile_string(outbound.get("password"), 4096):
+        raise ValueError("VPN: пустой или некорректный пароль")
+    if "obfs" in outbound:
+        obfs = _profile_fields(outbound["obfs"], {"type", "password"}, "обфускации Hysteria2")
+        if obfs.get("type") != "salamander" or not _profile_string(obfs.get("password"), 4096):
+            raise ValueError("VPN: поддерживается только обфускация salamander с паролем")
+    if kind == "shadowsocks":
+        method = outbound.get("method")
+        if not isinstance(method, str) or method not in _SS_METHODS:
+            raise ValueError("VPN: неподдерживаемый шифр Shadowsocks")
+        if method.startswith("2022-"):
+            key_size = 16 if method == "2022-blake3-aes-128-gcm" else 32
+            try:
+                valid_keys = all(len(base64.b64decode(key, validate=True)) == key_size
+                                 for key in outbound["password"].split(":"))
+            except ValueError:
+                valid_keys = False
+            if not valid_keys:
+                raise ValueError("VPN: некорректный ключ Shadowsocks 2022")
+    return outbound
+
+
 def validate_server(server: dict) -> dict:
+    if protocol := native_protocol(server):
+        native_path(server)
+        if any(key in server for key in ("outbound", "hy2", "ss")) or {"awg_id", "ovpn_id"} <= server.keys():
+            raise ValueError("VPN-профиль нельзя объединять с другими транспортами")
+        server["host"] = protocol
+        server["name"] = (str(server.get("name") or protocol).strip() or protocol)[:40]
+        return server
     host = str(server.get("host") or "").strip()
-    if not host or not (_is_ip(host) or _DOMAIN_RE.match(_idna(host.lower()))):
+    if not host or not (_is_ip(host) or _DOMAIN_RE.match(host.lower())):
         raise ValueError(f"Некорректный адрес сервера: {host!r}")
-    if not server.get("hy2") and not server.get("ss"):
+    if "outbound" in server:
+        if server.get("hy2") or server.get("ss"):
+            raise ValueError("VPN-профиль нельзя объединять с транспортами OBHOD")
+        _validate_profile_outbound(server["outbound"], host)
+        if server.get("name") and not _profile_string(server["name"], 4096):
+            raise ValueError("VPN: некорректное имя профиля")
+    elif not server.get("hy2") and not server.get("ss"):
         raise ValueError("У сервера нет ни одного транспорта")
     for key in ("hy2", "ss"):
         block = server.get(key)
@@ -393,7 +745,13 @@ def _bundled_server() -> dict | None:
 
 
 def load_servers() -> dict:
-    data = _read_json(servers_path(), None)
+    path = servers_path()
+    data = _read_json(path, None)
+    if sys.platform == "win32" and not path.exists():
+        legacy = _read_json(path.with_name("servers.json"), None)
+        if isinstance(legacy, dict) and isinstance(legacy.get("servers"), list):
+            data = legacy
+            _write_json(path, data)
     if not isinstance(data, dict) or not isinstance(data.get("servers"), list):
         data = {"active": "", "servers": []}
         bundled = _bundled_server()
@@ -414,6 +772,104 @@ def save_servers(data: dict) -> None:
 
 def list_servers() -> list[dict]:
     return load_servers()["servers"]
+
+
+def update_profile_options(server_id: str, **updates) -> dict:
+    """Update per-profile overrides (name, group, doh_server, mtu, sni, priority)."""
+    data = load_servers()
+    target = next((s for s in data["servers"] if s.get("id") == server_id), None)
+    if target is None:
+        raise KeyError(server_id)
+    if "name" in updates and updates["name"]:
+        target["name"] = str(updates["name"]).strip()[:40]
+    opts = dict(target.get("profile_options") or {})
+    for key in ("doh_server", "mtu", "sni", "group", "subscription_url", "priority"):
+        if key not in updates:
+            continue
+        val = updates[key]
+        if val is None or val == "":
+            opts.pop(key, None)
+        elif key == "mtu":
+            mtu = int(val)
+            if not 576 <= mtu <= 9000:
+                raise ValueError("MTU должен быть в диапазоне 576..9000")
+            opts[key] = mtu
+        elif key == "priority":
+            opts[key] = int(val)
+        else:
+            opts[key] = str(val).strip()
+    if opts:
+        target["profile_options"] = opts
+    else:
+        target.pop("profile_options", None)
+    save_servers(data)
+    return target
+
+
+def get_subscriptions() -> list[dict]:
+    stored = load_settings().get("subscriptions")
+    return list(stored) if isinstance(stored, list) else []
+
+
+def save_subscription(url: str, *, name: str = "", meta: dict | None = None,
+                      auto_update_hours: int = 24) -> dict:
+    settings = load_settings()
+    subs = list(settings.get("subscriptions") or [])
+    now = int(time.time())
+    entry = next((s for s in subs if s.get("url") == url), None)
+    if entry is None:
+        entry = {"url": url, "name": name or url, "auto_update_hours": int(auto_update_hours)}
+        subs.append(entry)
+    else:
+        if name:
+            entry["name"] = name
+        entry["auto_update_hours"] = int(auto_update_hours)
+    entry["updated_at"] = now
+    if meta:
+        for k in ("upload", "download", "total", "expire", "title"):
+            if k in meta and meta[k] is not None:
+                entry[k] = meta[k]
+        if meta.get("title") and not name:
+            entry["name"] = str(meta["title"])
+    settings["subscriptions"] = subs
+    save_settings(settings)
+    return entry
+
+
+def remove_subscription(url: str, *, delete_servers: bool = False) -> None:
+    settings = load_settings()
+    subs = [s for s in (settings.get("subscriptions") or []) if s.get("url") != url]
+    settings["subscriptions"] = subs
+    save_settings(settings)
+    if delete_servers:
+        data = load_servers()
+        data["servers"] = [
+            s for s in data["servers"]
+            if (s.get("profile_options") or {}).get("subscription_url") != url
+        ]
+        save_servers(data)
+
+
+def refresh_subscription(url: str) -> tuple[int, dict]:
+    """Re-fetch a subscription URL and replace/add its profiles cleanly."""
+    import obhod_profiles as profiles
+    fetched, meta = profiles.fetch_subscription(url)
+    sub_name = str(meta.get("title") or "").strip()
+    entry = save_subscription(url, name=sub_name, meta=meta)
+    data = load_servers()
+    kept = [s for s in data["servers"] if (s.get("profile_options") or {}).get("subscription_url") != url]
+    for srv in fetched:
+        opts = dict(srv.get("profile_options") or {})
+        opts["subscription_url"] = url
+        if entry.get("name"):
+            opts["group"] = entry["name"]
+        srv["profile_options"] = opts
+        kept.append(srv)
+    data["servers"] = kept
+    if data.get("active") not in {s.get("id") for s in kept} and kept:
+        data["active"] = kept[0]["id"]
+    save_servers(data)
+    return len(fetched), entry
 
 
 def active_server() -> dict:
@@ -468,10 +924,13 @@ def update_server(server_id: str, **fields) -> None:
 
 def remove_server(server_id: str) -> None:
     data = load_servers()
+    removed = next((s for s in data["servers"] if s.get("id") == server_id), None)
     data["servers"] = [s for s in data["servers"] if s.get("id") != server_id]
     if data.get("active") == server_id:
         data["active"] = data["servers"][0]["id"] if data["servers"] else ""
     save_servers(data)
+    if removed and native_protocol(removed):
+        native_path(removed).unlink(missing_ok=True)
 
 
 def _is_ip(value: str) -> bool:
@@ -489,31 +948,14 @@ def server_ip(server: dict) -> str:
     return socket.gethostbyname(host)
 
 
-def server_addresses() -> set[str]:
-    """Every address that counts as "the tunnel is up".
-
-    One VM can answer on several public IPv4 addresses and the exit address is
-    the machine's primary one, not necessarily the host the client dials. A
-    strict comparison with that host rejects a perfectly working tunnel, so any
-    configured server address is accepted.
-    """
-    addresses: set[str] = set()
-    for server in list_servers() or []:
-        try:
-            addresses.add(server_ip(server))
-        except OSError:
-            continue
-    try:
-        addresses.add(server_ip(active_server()))
-    except Exception:
-        pass
-    addresses.discard("")
-    return addresses
-
-
 def server_label(server: dict | None) -> str:
+    if protocol := native_protocol(server):
+        return f"{protocol} · настройки из файла"
     if not server:
         return "нет сервера"
+    if server.get("outbound"):
+        protocol = PROFILE_PROTOCOL_LABELS.get(server["outbound"].get("type"), "VPN")
+        return f"{server['name']}  ·  {protocol}  ·  {server['host']}"
     return f"{server['name']}  ·  {server['host']}"
 
 
@@ -548,26 +990,15 @@ def export_link(server: dict) -> str:
 
 
 def import_link(text: str) -> dict:
-    """Ссылка может прийти с переносами строк и лишним текстом — вычищаем."""
-    raw = text or ""
-    index = raw.lower().find("obhod://")
-    if index < 0:
+    text = text.strip()
+    if not text.startswith(LINK_SCHEME):
         raise ValueError("Ожидается ссылка вида obhod://add?d=…")
-    link = re.sub(r"\s+", "", raw[index:])
-    if link[:len(LINK_SCHEME)].lower() != LINK_SCHEME:
-        raise ValueError("Ожидается ссылка вида obhod://add?d=…")
-    blob = link[len(LINK_SCHEME):]
-    match = re.match(r"[A-Za-z0-9_\-=]+", blob)
-    blob = match.group(0) if match else ""
-    if not blob:
-        raise ValueError("В ссылке нет данных сервера")
+    blob = text[len(LINK_SCHEME):].split("&", 1)[0]
     blob += "=" * (-len(blob) % 4)
     try:
         payload = json.loads(base64.urlsafe_b64decode(blob.encode("ascii")).decode("utf-8"))
     except Exception as exc:
         raise ValueError(f"Ссылка повреждена: {exc}")
-
-
     if payload.get("v") != 1:
         raise ValueError("Неподдерживаемая версия ссылки")
     server = {"id": new_server_id(), "name": payload.get("n") or payload.get("h"), "host": payload.get("h"),
@@ -597,6 +1028,13 @@ def import_file(path: Path) -> dict:
 
 def build_outbounds(server: dict, transport: str) -> tuple[list[dict], str]:
     """Return (outbounds, final tag)."""
+    if "outbound" in server:
+        outbound = copy.deepcopy(_validate_profile_outbound(server["outbound"], server["host"]))
+        outbound["tag"] = _PROFILE_TAG
+        if not _is_ip(outbound["server"]):
+            # Bootstrap the proxy endpoint without going through its own DoH detour.
+            outbound["domain_resolver"] = "dns-local"
+        return [outbound, {"type": "direct", "tag": "direct"}], _PROFILE_TAG
     outbounds: list[dict] = []
     hy2 = server.get("hy2")
     ss = server.get("ss")
@@ -625,7 +1063,7 @@ def build_outbounds(server: dict, transport: str) -> tuple[list[dict], str]:
     if len(tags) > 1:
         outbounds.append({
             "type": "urltest", "tag": "auto", "outbounds": tags,
-            "url": "https://1.1.1.1/cdn-cgi/trace", "interval": "2m", "tolerance": 80,
+            "url": "https://1.1.1.1/cdn-cgi/trace", "interval": "3m", "tolerance": 80,
             "idle_timeout": "5m", "interrupt_exist_connections": False,
         })
         final = "auto"
@@ -635,77 +1073,230 @@ def build_outbounds(server: dict, transport: str) -> tuple[list[dict], str]:
     return outbounds, final
 
 
-def build_config(mode: str = "work", server: dict | None = None, target: str = "desktop") -> dict:
-    """target: 'desktop' (Windows/Linux) or 'android'."""
-    mode = mode if mode in VALID_MODES else "work"
+def parse_mixed_addresses(text: str, label: str = "Адреса") -> tuple[list[str], list[str]]:
+    """Parse a textbox containing domains, IPs, or CIDRs into (domains, cidrs)."""
+    domains: list[str] = []
+    cidrs: list[str] = []
+    errors: list[str] = []
+    for raw in re.split(r"[\n,;]+", text):
+        raw = raw.split("#", 1)[0].strip()
+        if not raw:
+            continue
+        try:
+            net = str(ipaddress.ip_network(raw, strict=False))
+            if net not in cidrs:
+                cidrs.append(net)
+            continue
+        except ValueError:
+            pass
+        dom = normalize_domain(raw)
+        if _DOMAIN_RE.match(dom):
+            if dom not in domains:
+                domains.append(dom)
+        else:
+            errors.append(raw)
+    if errors:
+        raise ValueError(f"{label}: не распознано — " + ", ".join(errors[:6]))
+    return domains, cidrs
+
+
+def _subtract_cidrs(excludes: list[str], includes: list[str]) -> list[str]:
+    """Remove any IPv4/IPv6 CIDR from route_exclude that overlaps a VPN+ included subnet."""
+    if not includes:
+        return list(excludes)
+    inc_nets = []
+    for item in includes:
+        try:
+            inc_nets.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            pass
+    if not inc_nets:
+        return list(excludes)
+    result: list[str] = []
+    for item in excludes:
+        try:
+            net = ipaddress.ip_network(item, strict=False)
+        except ValueError:
+            result.append(item)
+            continue
+        parts = [net]
+        for inc in inc_nets:
+            if inc.version != net.version:
+                continue
+            next_parts = []
+            for p in parts:
+                if p.overlaps(inc):
+                    if inc.subnet_of(p):
+                        next_parts.extend(p.address_exclude(inc))
+                else:
+                    next_parts.append(p)
+            parts = next_parts
+        for p in ipaddress.collapse_addresses(parts):
+            result.append(str(p))
+    return result
+
+
+def build_config(mode: str = "vpn_minus", server: dict | None = None, target: str = "desktop") -> dict:
+    """target: 'desktop' (Windows/Linux) or 'android'. Modes: vpn, vpn_minus, vpn_plus."""
+    raw_mode = str(mode or "")
+    privacy = raw_mode == "privacy"
+    mode = normalize_mode(raw_mode)
     server = server or active_server()
+    if native_protocol(server):
+        raise ValueError("Этот профиль запускается отдельно от sing-box")
     lists = get_lists()
     options = get_options()
-    proxy_domains = [_idna(d) for d in lists["proxy_domains"]]
-    direct_domains = [_idna(d) for d in lists["always_direct_domains"]]
-    work_domains = [_idna(d) for d in lists["work_direct_domains"]]
+    prof_opts = server.get("profile_options") or {}
+    if prof_opts.get("doh_server"):
+        options["doh_server"] = str(prof_opts["doh_server"])
+    if prof_opts.get("mtu"):
+        try:
+            options["mtu"] = int(prof_opts["mtu"])
+        except (TypeError, ValueError):
+            pass
+    standard = "outbound" in server
+    if standard:
+        validate_server(server)
     host_ip = server_ip(server)
-    privacy = mode == "privacy"
+    host_cidr = f"{host_ip}/{128 if standard and ipaddress.ip_address(host_ip).version == 6 else 32}"
     android = target == "android"
     outbounds, final = build_outbounds(server, options["transport"])
-    tags = {o["tag"] for o in outbounds}
-    dns_detour = "auto" if "auto" in tags else ("hy2" if "hy2" in tags else "ss")
+    if prof_opts.get("sni"):
+        custom_sni = _idna(str(prof_opts["sni"]).strip())
+        for ob in outbounds:
+            if isinstance(ob.get("tls"), dict):
+                ob["tls"]["server_name"] = custom_sni
 
-    # Hijack port 53 immediately at L4 so TUN DNS (198.18.0.2:53) never leaks
-    # to the VPS even before sniffing, then sniff SNI/HTTP/QUIC for domain rules.
+    # Multi-server auto-switching inside sing-box (urltest / failover) when enabled.
+    selection = options.get("server_selection", "manual")
+    extra_direct_cidrs: list[str] = [host_cidr]
+    if selection in ("auto_fastest", "failover") and not android:
+        all_sb = [s for s in list_servers() if not native_protocol(s)]
+        if len(all_sb) > 1:
+            if selection == "failover":
+                all_sb.sort(key=lambda s: int((s.get("profile_options") or {}).get("priority", 100)))
+            group_outbounds: list[dict] = []
+            group_tags: list[str] = []
+            for idx, candidate in enumerate(all_sb):
+                try:
+                    c_obs, c_final = build_outbounds(candidate, options["transport"])
+                except Exception:
+                    continue
+                prefix = f"srv{idx}-"
+                tag_map = {}
+                for ob in c_obs:
+                    if ob.get("tag") == "direct":
+                        continue
+                    old_tag = ob["tag"]
+                    new_tag = prefix + old_tag
+                    tag_map[old_tag] = new_tag
+                    ob_copy = copy.deepcopy(ob)
+                    ob_copy["tag"] = new_tag
+                    if "outbounds" in ob_copy:
+                        ob_copy["outbounds"] = [tag_map.get(t, t) for t in ob_copy["outbounds"]]
+                    group_outbounds.append(ob_copy)
+                if c_final in tag_map:
+                    group_tags.append(tag_map[c_final])
+                try:
+                    c_ip = server_ip(candidate)
+                    c_cidr = f"{c_ip}/{128 if ipaddress.ip_address(c_ip).version == 6 else 32}"
+                    if c_cidr not in extra_direct_cidrs:
+                        extra_direct_cidrs.append(c_cidr)
+                except Exception:
+                    pass
+            if len(group_tags) > 1:
+                group_outbounds.append({
+                    "type": "urltest",
+                    "tag": "obhod-auto",
+                    "outbounds": group_tags,
+                    "url": "https://1.1.1.1/cdn-cgi/trace",
+                    "interval": "2m" if selection == "auto_fastest" else "1m",
+                    "tolerance": 50 if selection == "auto_fastest" else 500,
+                    "idle_timeout": "5m",
+                    "interrupt_exist_connections": False,
+                })
+                group_outbounds.append({"type": "direct", "tag": "direct"})
+                outbounds = group_outbounds
+                final = "obhod-auto"
+
+    tags = {o["tag"] for o in outbounds}
+    dns_detour = final if (standard or final == "obhod-auto") else ("auto" if "auto" in tags else ("hy2" if "hy2" in tags else "ss"))
+    doh = {"type": "https", "tag": "doh", "server": options["doh_server"], "path": "/dns-query",
+           "detour": dns_detour}
+    if (standard or final == "obhod-auto") and not _is_ip(options["doh_server"]):
+        doh["domain_resolver"] = "dns-local"
+
+    proxy_domains = [_idna(d) for d in (lists.get("proxy_domains") or [])]
+    direct_domains = [_idna(d) for d in (lists.get("always_direct_domains") or [])]
+
     route_rules: list[dict] = [
         {"port": 53, "action": "hijack-dns"},
         {"action": "sniff", "timeout": "300ms"},
         {"protocol": "dns", "action": "hijack-dns"},
-        {"ip_cidr": [f"{host_ip}/32"], "outbound": "direct"},
-        {"ip_is_private": True, "outbound": "direct"},
+        {"ip_cidr": extra_direct_cidrs, "outbound": "direct"},
     ]
-    if not android and lists.get("direct_apps"):
-        route_rules.append({"process_name": lists["direct_apps"], "outbound": "direct"})
-    if not android and lists.get("proxy_apps"):
-        route_rules.append({"process_name": lists["proxy_apps"], "outbound": final})
-    if proxy_domains:
-        route_rules.append({"domain_suffix": proxy_domains, "outbound": final})
-    if direct_domains:
-        route_rules.append({"domain_suffix": direct_domains, "outbound": "direct"})
-    if lists["always_direct_cidr"]:
-        route_rules.append({"ip_cidr": lists["always_direct_cidr"], "outbound": "direct"})
-    if privacy:
-        # The TUN owns an IPv6 route in this mode, then rejects public IPv6 so a
-        # native ISP IPv6 path cannot bypass the VPS.
-        route_rules.append({"ip_version": 6, "action": "reject"})
-    if mode == "work" and work_domains:
-        route_rules.append({"domain_suffix": work_domains, "outbound": "direct"})
-    if mode == "work" and lists.get("work_direct_cidr"):
-        route_rules.append({"ip_cidr": lists["work_direct_cidr"], "outbound": "direct"})
+    dns_rules: list[dict] = []
+    route_exclude = list(lists["route_exclude"])
 
-    dns_rules = []
-    if proxy_domains:
-        dns_rules.append({"domain_suffix": proxy_domains, "server": "doh"})
-    if direct_domains:
-        dns_rules.append({"domain_suffix": direct_domains, "server": "dns-local"})
+    if mode == "vpn_plus":
+        # VPN+ : everything goes direct EXCEPT chosen apps, domains, and IP/subnets.
+        proxy_cidr = lists.get("proxy_cidr") or []
+        if proxy_cidr:
+            # Evaluated BEFORE ip_is_private so office subnets (192.168.x.x) go into VPN.
+            route_rules.append({"ip_cidr": proxy_cidr, "outbound": final})
+            route_exclude = _subtract_cidrs(route_exclude, proxy_cidr)
+        route_rules.append({"ip_is_private": True, "outbound": "direct"})
+        if not android and lists.get("proxy_apps"):
+            route_rules.append({"process_name": lists["proxy_apps"], "outbound": final})
+        if proxy_domains:
+            route_rules.append({"domain_suffix": proxy_domains, "outbound": final})
+            dns_rules.append({"domain_suffix": proxy_domains, "server": "doh"})
+        route_final = "direct"
+        dns_final = "dns-local"
+    elif mode == "vpn":
+        # VPN : all internet traffic through VPN; LAN stays local.
+        route_rules.append({"ip_is_private": True, "outbound": "direct"})
+        if privacy:
+            route_rules.append({"ip_version": 6, "action": "reject"})
+        route_final = final
+        dns_final = "doh"
+    else:
+        # VPN- : all internet traffic through VPN EXCEPT chosen direct apps/domains/subnets.
+        route_rules.append({"ip_is_private": True, "outbound": "direct"})
+        if not android and lists.get("direct_apps"):
+            route_rules.append({"process_name": lists["direct_apps"], "outbound": "direct"})
+        if direct_domains:
+            route_rules.append({"domain_suffix": direct_domains, "outbound": "direct"})
+            dns_rules.append({"domain_suffix": direct_domains, "server": "dns-local"})
+        if lists.get("always_direct_cidr"):
+            route_rules.append({"ip_cidr": lists["always_direct_cidr"], "outbound": "direct"})
+        route_final = final
+        dns_final = "doh"
 
+    kill_switch = bool(options.get("kill_switch"))
+    sb_log_level = {"minimal": "error", "standard": "info", "diagnostic": "debug"}.get(
+        options.get("log_level", "standard"), "info"
+    )
     tun = {
         "type": "tun",
         "tag": "tun-in",
         "interface_name": f"obh{int(time.time()) % 1000000}",
-        "address": [f"{TUN_ADDR}/30", TUN_IPV6_ADDR] if privacy else [f"{TUN_ADDR}/30"],
+        "address": [f"{TUN_ADDR}/30", TUN_IPV6_ADDR] if (privacy or kill_switch) else [f"{TUN_ADDR}/30"],
         "mtu": 1280 if android else int(options["mtu"]),
         "auto_route": True,
-        "strict_route": privacy,
+        "strict_route": privacy or kill_switch,
         "stack": "system" if android else "mixed",
-        "route_exclude_address": list(lists["route_exclude"]) + [f"{host_ip}/32"],
+        "route_exclude_address": route_exclude + [host_cidr],
     }
     return {
-        "log": {"level": "info", "timestamp": True},
+        "log": {"level": sb_log_level, "timestamp": True},
         "dns": {
             "servers": [
-                {"type": "https", "tag": "doh", "server": options["doh_server"], "path": "/dns-query",
-                 "detour": dns_detour},
+                doh,
                 {"type": "local", "tag": "dns-local"},
             ],
             "rules": dns_rules,
-            "final": "doh",
+            "final": dns_final,
             "strategy": "ipv4_only",
             "independent_cache": True,
         },
@@ -713,9 +1304,9 @@ def build_config(mode: str = "work", server: dict | None = None, target: str = "
         "outbounds": outbounds,
         "route": {
             "auto_detect_interface": not android,
-            "default_domain_resolver": "doh",
+            "default_domain_resolver": dns_final,
             "rules": route_rules,
-            "final": final,
+            "final": route_final,
         },
     }
 
@@ -724,9 +1315,37 @@ def config_file() -> Path:
     return plat.app_dir() / "obhod-singbox.json"
 
 
-def write_config(mode: str | None = None) -> Path:
+def _profile_runtime_config() -> Path:
+    return config_file().with_name("obhod-profile-runtime.json")
+
+
+_PROBE_TAG = "obhod-readiness"
+_PROBE_HOST = "api.ipify.org"
+
+
+def _enable_profile_probe(config: dict) -> None:
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    config["inbounds"].append({
+        "type": "http", "tag": _PROBE_TAG, "listen": "127.0.0.1", "listen_port": port,
+        "users": [{"username": "readiness", "password": secrets.token_urlsafe(24)}],
+    })
+    config["route"]["rules"][:0] = [
+        {"inbound": [_PROBE_TAG], "domain": [_PROBE_HOST], "port": [443],
+         "action": "route", "outbound": config["route"]["final"]},
+        {"inbound": [_PROBE_TAG], "action": "reject"},
+    ]
+
+
+def write_config(mode: str | None = None, *, for_launch: bool = False) -> Path:
     path = config_file()
-    _write_json(path, build_config(mode or get_mode()))
+    server = active_server()
+    config = build_config(mode or get_mode(), server)
+    if for_launch and "outbound" in server:
+        path = _profile_runtime_config()
+        _enable_profile_probe(config)
+    _write_json(path, config)
     return path
 
 
@@ -742,11 +1361,32 @@ def check_config(path: Path) -> tuple[bool, str]:
 
 
 def is_obhod_on() -> bool:
-    return plat.find_running_pid() is not None and plat.tun_up()
+    from obhod_openvpn import is_running as ovpn_running
+    if ovpn_running():
+        return True
+    if plat.find_running_pid() is not None and plat.tun_up():
+        return True
+    import obhod_awg
+    return obhod_awg.is_running()
 
 
 def stop_obhod() -> None:
     emit_log("Отключение туннеля…", "CMD")
+    if hasattr(plat, "disable_kill_switch"):
+        try:
+            plat.disable_kill_switch()
+        except Exception as exc:
+            emit_log(f"Ошибка снятия Kill Switch: {exc}", "WARN")
+    import obhod_openvpn
+    if obhod_openvpn.is_running():
+        obhod_openvpn.stop()
+        emit_log("OpenVPN выключен", "OK")
+        return
+    import obhod_awg
+    if obhod_awg.is_running():
+        obhod_awg.stop()
+        emit_log("Туннель AmneziaWG выключен", "OK")
+        return
     plat.stop_singbox()
     time.sleep(1)
     plat.clear_leftovers()
@@ -755,10 +1395,36 @@ def stop_obhod() -> None:
 
 
 def start_obhod() -> tuple[bool, str]:
+    assert plat is not None
     server = active_server()
+    if "ovpn_id" in server:
+        import obhod_openvpn
+        if plat.find_running_pid() is not None:
+            return False, "Сначала отключи текущий туннель sing-box."
+        import obhod_awg
+        if obhod_awg.is_running():
+            return False, "Сначала отключи туннель AmneziaWG."
+        plat.restore_privacy_policies()
+        mode = get_mode()
+        lists = get_lists()
+        emit_log(f"Запуск OpenVPN · {server['name']} · режим {MODE_NAMES.get(mode, mode)}", "CMD")
+        return obhod_openvpn.start(native_path(server), mode=mode, lists=lists)
+    if "awg_id" in server:
+        import obhod_awg
+        if plat.find_running_pid() is not None:
+            return False, "Сначала отключи туннель sing-box"
+        import obhod_openvpn
+        if obhod_openvpn.is_running():
+            return False, "Сначала отключи туннель OpenVPN"
+        plat.restore_privacy_policies()
+        mode = get_mode()
+        lists = get_lists()
+        ks = bool(get_options().get("kill_switch"))
+        emit_log(f"Запуск AmneziaWG · {server['name']} · режим {MODE_NAMES.get(mode, mode)}", "CMD")
+        return obhod_awg.start(awg_path(server), mode=mode, lists=lists, kill_switch=ks)
     mode = get_mode()
-    expected_ip = server_ip(server)
-    expected_ips = server_addresses() or {expected_ip}
+    imported = "outbound" in server
+    expected_ip = None if imported else server_ip(server)
     emit_log(f"Запуск туннеля · {server['name']} ({server['host']}) · режим {mode}", "CMD")
     if is_obhod_on():
         if mode == "privacy":
@@ -770,7 +1436,7 @@ def start_obhod() -> tuple[bool, str]:
         emit_log("Туннель уже работает", "OK")
         return True, "Уже включено"
     try:
-        cfg = write_config(mode)
+        cfg = write_config(mode, for_launch=True)
         ok, detail = check_config(cfg)
         if not ok:
             emit_log("Конфигурация sing-box не прошла проверку", "ERROR")
@@ -779,17 +1445,6 @@ def start_obhod() -> tuple[bool, str]:
     except Exception as exc:
         emit_log(f"Подготовка не удалась: {exc}", "ERROR")
         return False, str(exc)
-
-    # The provider address the traffic leaves from while no tunnel is up. Any
-    # exit address that differs from it proves the traffic went elsewhere, which
-    # also covers a VM whose primary address is not in the server list.
-    direct_ip = ""
-    try:
-        ok_direct, direct_ip = tunnel_ip()
-        if not ok_direct:
-            direct_ip = ""
-    except Exception:
-        direct_ip = ""
 
     plat.stop_singbox()
     plat.clear_leftovers()
@@ -810,22 +1465,15 @@ def start_obhod() -> tuple[bool, str]:
 
     public_ip, ok_ip = "", False
     for _ in range(3):
-        ok_ip, public_ip = tunnel_ip()
-        if ok_ip and (public_ip in expected_ips or (direct_ip and public_ip != direct_ip)):
+        ok_ip, public_ip = profile_tunnel_ip() if imported else tunnel_ip()
+        if ok_ip and (imported or public_ip == expected_ip):
             break
         time.sleep(2)
-    passed = ok_ip and (public_ip in expected_ips or (direct_ip and public_ip != direct_ip))
-    if not passed:
+    if not ok_ip or (not imported and public_ip != expected_ip):
         stop_obhod()
         detail = public_ip or "нет ответа"
         emit_log(f"Проверка IP не пройдена · {detail}", "ERROR")
-        return False, (f"Туннель не прошёл проверку внешнего IP: {detail}\n"
-                       f"Ожидался один из адресов сервера, например {expected_ip}."
-                       + (f"\nДо включения туннеля внешний IP был {direct_ip}." if direct_ip else ""))
-    if public_ip not in expected_ips:
-        emit_log(f"Выход через адрес сервера {public_ip}, которого нет в списке", "WARN")
-    elif public_ip != expected_ip:
-        emit_log(f"Выход через другой адрес того же сервера · {public_ip}", "WARN")
+        return False, f"Туннель не прошёл проверку внешнего IP: {detail}"
     emit_log(f"Внешний IP подтверждён · {public_ip}", "OK")
     if mode == "privacy":
         try:
@@ -837,13 +1485,24 @@ def start_obhod() -> tuple[bool, str]:
         emit_log("DNS · IPv6 · WebRTC · геолокация защищены", "OK")
     else:
         plat.restore_privacy_policies()
+    try:
+        ks_enabled = bool(get_options().get("kill_switch"))
+    except Exception:
+        ks_enabled = False
+    if ks_enabled and hasattr(plat, "enable_kill_switch"):
+        try:
+            plat.enable_kill_switch(server_ip(server))
+            emit_log("Kill Switch активен · прямой выход в интернет заблокирован", "OK")
+        except Exception as exc:
+            emit_log(f"Kill Switch не удалось включить: {exc}", "WARN")
     return True, f"Включено · {server['name']} · IP {public_ip}"
 
 
 def restart_if_running() -> tuple[bool, str] | None:
     """Apply new settings/server to a live tunnel. Returns None if the tunnel was off."""
     if not is_obhod_on():
-        write_config()
+        if not native_protocol(active_server()):
+            write_config()
         return None
     stop_obhod()
     time.sleep(1)
@@ -868,9 +1527,43 @@ def tunnel_ip() -> tuple[bool, str]:
     return False, last_error
 
 
+def profile_tunnel_ip() -> tuple[bool, str]:
+    """Use a scoped, authenticated loopback CONNECT; never fall back to direct."""
+    connection = None
+    try:
+        config = _read_json(_profile_runtime_config(), {})
+        probe = next(i for i in config["inbounds"] if i.get("tag") == _PROBE_TAG)
+        user = probe["users"][0]
+        auth = base64.b64encode(f"{user['username']}:{user['password']}".encode("ascii")).decode("ascii")
+        connection = http.client.HTTPSConnection(
+            "127.0.0.1", port=int(probe["listen_port"]), timeout=6, context=ssl.create_default_context(),
+        )
+        connection.set_tunnel(_PROBE_HOST, 443, headers={"Proxy-Authorization": f"Basic {auth}"})
+        connection.request("GET", "/")
+        with connection.getresponse() as response:
+            if response.status != 200:
+                return False, "Сервис проверки IP не ответил"
+            return True, str(ipaddress.IPv4Address(response.read(64).decode("ascii").strip()))
+    except (OSError, ValueError, TypeError, KeyError, IndexError, StopIteration, http.client.HTTPException):
+        return False, "Нет ответа через выбранный VPN-профиль"
+    finally:
+        if connection is not None:
+            connection.close()
+
+
 def privacy_status() -> tuple[bool, str]:
+    server = active_server()
+    assert plat is not None
+    if "outbound" in server:
+        # Show egress through this profile separately from the legacy system-wide check.
+        ok, value = profile_tunnel_ip()
+        if not ok:
+            return False, value
+        if not plat.privacy_policies_ok():
+            return False, "Политики браузеров не применены"
+        return True, f"IP профиля: {value}; полный тест утечек не выполнен"
     ok_ip, public_ip = tunnel_ip()
-    if not ok_ip or public_ip not in server_addresses():
+    if not ok_ip or public_ip != server_ip(server):
         return False, f"IP не защищён: {public_ip or 'нет ответа'}"
     if not plat.privacy_policies_ok():
         return False, "Политики браузеров не применены"
@@ -889,3 +1582,327 @@ def export_android_profile(server: dict) -> dict:
     """A full sing-box profile for the Android app with the user's current lists."""
     cfg = build_config("work", server, target="android")
     return copy.deepcopy(cfg)
+
+
+# ─── v3 multi-VPN model & priority route compiler ─────────────
+
+VPN_ROUTING_MODES = ("all", "except", "only")
+
+
+def classify_rule_entry(raw: str) -> tuple[str, str]:
+    """Classify a single rule item into ('cidr' | 'app' | 'domain', normalized)."""
+    item = raw.split("#", 1)[0].strip()
+    if not item:
+        return "", ""
+    try:
+        return "cidr", str(ipaddress.ip_network(item, strict=False))
+    except ValueError:
+        pass
+    low = item.lower()
+    if (
+        low.endswith((".exe", ".app", ".bin"))
+        or ("/" in item or "\\" in item)
+        or ("." not in item and _PROCESS_RE.match(item))
+    ):
+        proc = normalize_process(item)
+        if _PROCESS_RE.match(proc):
+            return "app", proc
+    dom = normalize_domain(item)
+    if _DOMAIN_RE.match(dom):
+        return "domain", dom
+    raise ValueError(f"Не распознано правило: {raw!r}")
+
+
+def parse_vpn_rules(items: list[str] | str) -> dict[str, list[str]]:
+    """Split mixed domains, IP/CIDRs and process names into structured lists."""
+    raw_list = re.split(r"[\n,;]+", items) if isinstance(items, str) else list(items or [])
+    result: dict[str, list[str]] = {"domains": [], "cidrs": [], "apps": []}
+    for raw in raw_list:
+        kind, val = classify_rule_entry(str(raw))
+        if not kind:
+            continue
+        bucket = {"cidr": "cidrs", "app": "apps", "domain": "domains"}[kind]
+        if val not in result[bucket]:
+            result[bucket].append(val)
+    return result
+
+
+def vpn_protocol_label(server: dict) -> str:
+    if native := native_protocol(server):
+        return native
+    if "outbound" in server:
+        ob = server["outbound"]
+        kind = str(ob.get("type") or "").lower()
+        if kind == "vless" and (ob.get("tls") or {}).get("reality", {}).get("enabled"):
+            return "VLESS Reality"
+        return PROFILE_PROTOCOL_LABELS.get(kind, kind.upper())
+    if server.get("hy2") or server.get("ss"):
+        return "VPS"
+    return "VPN"
+
+
+def update_vpn(
+    server_id: str,
+    *,
+    name: str | None = None,
+    enabled: bool | None = None,
+    backup_id: str | None = None,
+    vpn_mode: str | None = None,
+    vpn_rules: list[str] | None = None,
+    raw_config: str | None = None,
+) -> dict:
+    """Update multi-VPN fields on a stored server record."""
+    data = load_servers()
+    target = next((s for s in data["servers"] if s.get("id") == server_id), None)
+    if target is None:
+        raise KeyError(server_id)
+    if name is not None and name.strip():
+        target["name"] = name.strip()[:40]
+    if enabled is not None:
+        target["enabled"] = bool(enabled)
+    if backup_id is not None:
+        target["backup_id"] = "" if backup_id == server_id else str(backup_id).strip()
+    if vpn_mode is not None:
+        if vpn_mode not in VPN_ROUTING_MODES:
+            raise ValueError("Режим трафика должен быть all, except или only")
+        target["vpn_mode"] = vpn_mode
+    if vpn_rules is not None:
+        cleaned = [str(r).strip() for r in vpn_rules if str(r).strip()]
+        parse_vpn_rules(cleaned)  # validate before saving
+        target["vpn_rules"] = cleaned
+    if raw_config is not None:
+        target["raw_config"] = str(raw_config)
+    save_servers(data)
+    return target
+
+
+def build_multi_config(
+    vpns: list[dict] | None = None,
+    *,
+    active_overrides: dict[str, str] | None = None,
+    target: str = "desktop",
+) -> dict:
+    """Compile a single sing-box TUN config for multiple simultaneously enabled VPNs.
+
+    Priority order:
+      1. 'only' VPNs (exact domains, CIDRs including private office subnets, apps)
+      2. Private LAN direct
+      3. 'except' VPNs (exclusions -> direct, remaining traffic -> this VPN)
+      4. 'all' VPNs (remaining traffic -> this VPN)
+    """
+    all_servers = list(vpns) if vpns is not None else list_servers()
+    by_id = {s.get("id"): s for s in all_servers if s.get("id")}
+    overrides = active_overrides or {}
+    enabled_vpns = [s for s in all_servers if s.get("enabled") and not native_protocol(s)]
+    if not enabled_vpns:
+        raise ValueError("Нет ни одного включённого sing-box VPN")
+
+    options = get_options()
+    lists = get_lists()
+    android = target == "android"
+    route_exclude = list(lists.get("route_exclude") or DEFAULT_LISTS["route_exclude"])
+
+    outbounds: list[dict] = []
+    direct_server_cidrs: list[str] = []
+    vpn_tags: dict[str, str] = {}
+
+    for idx, vpn in enumerate(enabled_vpns):
+        vid = str(vpn.get("id") or idx)
+        effective = by_id.get(overrides.get(vid, ""), vpn)
+        if native_protocol(effective):
+            effective = vpn
+        c_obs, c_final = build_outbounds(effective, options["transport"])
+        prefix = f"v{idx}-"
+        tag_map: dict[str, str] = {}
+        for ob in c_obs:
+            if ob.get("tag") == "direct":
+                continue
+            old_tag = ob["tag"]
+            new_tag = prefix + old_tag
+            tag_map[old_tag] = new_tag
+            ob_copy = copy.deepcopy(ob)
+            ob_copy["tag"] = new_tag
+            if "outbounds" in ob_copy:
+                ob_copy["outbounds"] = [tag_map.get(t, t) for t in ob_copy["outbounds"]]
+            outbounds.append(ob_copy)
+        if c_final in tag_map:
+            vpn_tags[vid] = tag_map[c_final]
+        try:
+            ip = server_ip(effective)
+            cidr = f"{ip}/{128 if ipaddress.ip_address(ip).version == 6 else 32}"
+            if cidr not in direct_server_cidrs:
+                direct_server_cidrs.append(cidr)
+        except Exception:
+            pass
+
+    outbounds.append({"type": "direct", "tag": "direct"})
+
+    route_rules: list[dict] = [
+        {"port": 53, "action": "hijack-dns"},
+        {"action": "sniff", "timeout": "300ms"},
+        {"protocol": "dns", "action": "hijack-dns"},
+    ]
+    if direct_server_cidrs:
+        route_rules.append({"ip_cidr": direct_server_cidrs, "outbound": "direct"})
+
+    dns_rules: list[dict] = []
+    only_vpns = [v for v in enabled_vpns if (v.get("vpn_mode") or "all") == "only"]
+    except_vpns = [v for v in enabled_vpns if (v.get("vpn_mode") or "all") == "except"]
+    all_vpns = [v for v in enabled_vpns if (v.get("vpn_mode") or "all") == "all"]
+
+    # Priority 1: ONLY VPNs (evaluated BEFORE ip_is_private so office 10.x.x.x subnets work!)
+    for v in only_vpns:
+        tag = vpn_tags.get(str(v.get("id") or ""))
+        if not tag:
+            continue
+        parsed = parse_vpn_rules(v.get("vpn_rules") or [])
+        if parsed["cidrs"]:
+            route_rules.append({"ip_cidr": parsed["cidrs"], "outbound": tag})
+            route_exclude = _subtract_cidrs(route_exclude, parsed["cidrs"])
+        if not android and parsed["apps"]:
+            route_rules.append({"process_name": parsed["apps"], "outbound": tag})
+        if parsed["domains"]:
+            route_rules.append({"domain_suffix": parsed["domains"], "outbound": tag})
+            dns_rules.append({"domain_suffix": parsed["domains"], "server": "doh"})
+
+    route_rules.append({"ip_is_private": True, "outbound": "direct"})
+
+    # Priority 2: EXCEPT VPNs
+    route_final = "direct"
+    dns_final = "dns-local"
+    for v in except_vpns:
+        tag = vpn_tags.get(str(v.get("id") or ""))
+        if not tag:
+            continue
+        parsed = parse_vpn_rules(v.get("vpn_rules") or [])
+        if not android and parsed["apps"]:
+            route_rules.append({"process_name": parsed["apps"], "outbound": "direct"})
+        if parsed["domains"]:
+            route_rules.append({"domain_suffix": parsed["domains"], "outbound": "direct"})
+            dns_rules.append({"domain_suffix": parsed["domains"], "server": "dns-local"})
+        if parsed["cidrs"]:
+            route_rules.append({"ip_cidr": parsed["cidrs"], "outbound": "direct"})
+        if route_final == "direct":
+            route_final = tag
+            dns_final = "doh"
+
+    # Priority 3: ALL VPNs
+    for v in all_vpns:
+        tag = vpn_tags.get(str(v.get("id") or ""))
+        if tag and route_final == "direct":
+            route_final = tag
+            dns_final = "doh"
+
+    primary_dns_detour = route_final if route_final != "direct" else next(iter(vpn_tags.values()), "direct")
+    doh: dict = {
+        "type": "https",
+        "tag": "doh",
+        "server": options["doh_server"],
+        "path": "/dns-query",
+        "detour": primary_dns_detour,
+    }
+    if not _is_ip(options["doh_server"]):
+        doh["domain_resolver"] = "dns-local"
+
+    kill_switch = bool(options.get("kill_switch"))
+    sb_log_level = {"minimal": "error", "standard": "info", "diagnostic": "debug"}.get(
+        options.get("log_level", "standard"), "info"
+    )
+    tun = {
+        "type": "tun",
+        "tag": "tun-in",
+        "interface_name": f"obh{int(time.time()) % 1000000}",
+        "address": [f"{TUN_ADDR}/30", TUN_IPV6_ADDR] if kill_switch else [f"{TUN_ADDR}/30"],
+        "mtu": 1280 if android else int(options["mtu"]),
+        "auto_route": True,
+        "strict_route": kill_switch,
+        "stack": "system" if android else "mixed",
+        "route_exclude_address": route_exclude,
+    }
+    if android:
+        tun.pop("interface_name", None)
+        tun.pop("strict_route", None)
+    return {
+        "log": {"level": sb_log_level, "timestamp": True},
+        "dns": {
+            "servers": [
+                doh,
+                {"type": "local", "tag": "dns-local"},
+            ],
+            "rules": dns_rules,
+            "final": dns_final,
+            "independent_cache": True,
+        },
+        "inbounds": [tun],
+        "outbounds": outbounds,
+        "route": {
+            "auto_detect_interface": True,
+            "default_domain_resolver": "dns-local",
+            "rules": route_rules,
+            "final": route_final,
+        },
+    }
+
+
+def start_multi_obhod(active_overrides: dict[str, str] | None = None) -> tuple[bool, str]:
+    """Start or reconcile all currently enabled VPNs (sing-box multi-tunnel + optional native)."""
+    assert plat is not None
+    all_servers = list_servers()
+    enabled = [s for s in all_servers if s.get("enabled")]
+    if not enabled:
+        stop_obhod()
+        return True, "Все VPN выключены"
+
+    sb_enabled = [s for s in enabled if not native_protocol(s)]
+    native_enabled = [s for s in enabled if native_protocol(s)]
+
+    # Start sing-box multi-tunnel if any sing-box VPNs are enabled
+    if sb_enabled:
+        try:
+            cfg_dict = build_multi_config(all_servers, active_overrides=active_overrides)
+            cfg = config_file()
+            _write_json(cfg, cfg_dict)
+            ok, detail = check_config(cfg)
+            if not ok:
+                emit_log(f"Конфигурация sing-box отклонена: {detail}", "ERROR")
+                return False, detail
+        except Exception as exc:
+            emit_log(f"Ошибка сборки мульти-конфига: {exc}", "ERROR")
+            return False, str(exc)
+
+        plat.stop_singbox()
+        plat.clear_leftovers()
+        time.sleep(0.5)
+        if not plat.launch_singbox(cfg):
+            tail = plat.core_log_tail()
+            plat.clear_leftovers()
+            emit_log("sing-box не запустился", "ERROR")
+            return False, f"sing-box не запустился.\n{tail}"
+        emit_log(f"Мульти-туннель активен · VPN: {', '.join(s['name'] for s in sb_enabled)}", "OK")
+    else:
+        plat.stop_singbox()
+
+    # Start native VPNs (AmneziaWG / OpenVPN) if enabled
+    for nv in native_enabled:
+        mode_map = {"all": "vpn", "except": "vpn_minus", "only": "vpn_plus"}
+        nmode = mode_map.get(nv.get("vpn_mode") or "all", "vpn")
+        parsed = parse_vpn_rules(nv.get("vpn_rules") or [])
+        nlists = {
+            "proxy_domains": parsed["domains"],
+            "proxy_cidr": parsed["cidrs"],
+            "always_direct_domains": parsed["domains"],
+            "always_direct_cidr": parsed["cidrs"],
+        }
+        if "ovpn_id" in nv:
+            import obhod_openvpn
+            ok, msg = obhod_openvpn.start(native_path(nv), mode=nmode, lists=nlists)
+            if not ok:
+                return False, msg
+        elif "awg_id" in nv:
+            import obhod_awg
+            ks = bool(get_options().get("kill_switch"))
+            ok, msg = obhod_awg.start(awg_path(nv), mode=nmode, lists=nlists, kill_switch=ks)
+            if not ok:
+                return False, msg
+
+    return True, f"Активно VPN: {len(enabled)}"

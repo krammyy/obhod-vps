@@ -9,7 +9,10 @@ Linux; Privacy mode still enforces strict routing, DoH and an IPv6 block.
 """
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import os
 import re
 import shutil
@@ -243,3 +246,106 @@ def ssh_key_dir() -> Path:
     path.mkdir(exist_ok=True)
     path.chmod(0o700)
     return path
+
+
+def setup_app_icon() -> Path | None:
+    for path in (Path("/usr/share/icons/hicolor/256x256/apps/obhod-vps.png"),
+                 Path(__file__).resolve().parent / "obhod-icon.png"):
+        if path.is_file():
+            return path
+    return None
+
+
+def set_app_user_model_id() -> None:
+    pass
+
+
+def _autostart_file() -> Path:
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "autostart"
+    return base / "obhod.desktop"
+
+
+def get_autostart() -> bool:
+    return _autostart_file().is_file()
+
+
+def set_autostart(enabled: bool) -> None:
+    desktop = _autostart_file()
+    if not enabled:
+        desktop.unlink(missing_ok=True)
+        return
+    desktop.parent.mkdir(parents=True, exist_ok=True)
+    app_py = Path(__file__).resolve().with_name("obhod_app.py")
+    exec_cmd = shutil.which("obhod-vps") or f"{sys.executable} {app_py}"
+    icon = setup_app_icon()
+    desktop.write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        f"Name={core.APP_NAME}\n"
+        f"Exec={exec_cmd}\n"
+        f"Icon={icon or 'obhod-vps'}\n"
+        "Terminal=false\n"
+        "X-GNOME-Autostart-enabled=true\n",
+        encoding="utf-8",
+    )
+
+
+_NFT_TABLE = "obhod_ks"
+
+
+def _nft_cmd(args: list[str]) -> subprocess.CompletedProcess | None:
+    nft = shutil.which("nft") or "/usr/sbin/nft"
+    if not Path(nft).is_file():
+        return None
+    cmd = [nft, *args]
+    if os.geteuid() != 0:
+        pkexec = shutil.which("pkexec")
+        if pkexec:
+            cmd = [pkexec, *cmd]
+    try:
+        return run_hidden(cmd, timeout=10)
+    except Exception:
+        return None
+
+
+def enable_kill_switch(vpn_server_ip: str = "") -> None:
+    """Block non-VPN egress on Linux using a dedicated nftables table."""
+    disable_kill_switch()
+    allow_server = f"ip daddr {vpn_server_ip} accept;" if vpn_server_ip and ":" not in vpn_server_ip else ""
+    allow_server6 = f"ip6 daddr {vpn_server_ip} accept;" if vpn_server_ip and ":" in vpn_server_ip else ""
+    ruleset = (
+        f"add table inet {_NFT_TABLE}\n"
+        f"add chain inet {_NFT_TABLE} output {{ type filter hook output priority 0; policy drop; }}\n"
+        f"add rule inet {_NFT_TABLE} output oifname \"lo\" accept\n"
+        f"add rule inet {_NFT_TABLE} output oifname \"obh*\" accept\n"
+        f"add rule inet {_NFT_TABLE} output oifname \"tun*\" accept\n"
+        f"add rule inet {_NFT_TABLE} output ct state established,related accept\n"
+        f"add rule inet {_NFT_TABLE} output ip daddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8 }} accept\n"
+        f"add rule inet {_NFT_TABLE} output ip6 daddr {{ ::1, fc00::/7, fe80::/10 }} accept\n"
+    )
+    if allow_server:
+        ruleset += f"add rule inet {_NFT_TABLE} output {allow_server}\n"
+    if allow_server6:
+        ruleset += f"add rule inet {_NFT_TABLE} output {allow_server6}\n"
+    nft = shutil.which("nft") or "/usr/sbin/nft"
+    if not Path(nft).is_file():
+        raise RuntimeError("nftables (nft) не найден для Kill Switch")
+    cmd = [nft, "-f", "-"]
+    if os.geteuid() != 0:
+        pkexec = shutil.which("pkexec")
+        if pkexec:
+            cmd = [pkexec, *cmd]
+    res = subprocess.run(cmd, input=ruleset, text=True, capture_output=True, timeout=10)
+    if res.returncode != 0:
+        raise RuntimeError((res.stderr or "Не удалось применить правила nftables").strip()[:200])
+
+
+def disable_kill_switch() -> None:
+    _nft_cmd(["delete", "table", "inet", _NFT_TABLE])
+
+
+def open_folder(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    opener = shutil.which("xdg-open")
+    if opener:
+        subprocess.Popen([opener, str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

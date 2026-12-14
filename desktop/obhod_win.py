@@ -11,8 +11,14 @@ import shutil
 import subprocess
 import sys
 import time
-import winreg
-from ctypes import wintypes
+try:
+    import winreg
+except ImportError:
+    winreg = None  # type: ignore[assignment]
+try:
+    from ctypes import wintypes
+except ImportError:
+    wintypes = None  # type: ignore[assignment]
 from pathlib import Path
 
 import obhod_core as core
@@ -25,16 +31,19 @@ FONT_MONO = "Consolas"
 PRIVACY_EXTRA = " · WebRTC ограничен"
 _APP_MUTEX_HANDLE = None
 
+_REG_DWORD = winreg.REG_DWORD if winreg else 4
+_REG_SZ = winreg.REG_SZ if winreg else 1
+
 # Browser policies are enabled only while Privacy mode is active and are restored
 # to their exact previous values when the tunnel is stopped or the mode changes.
 PRIVACY_POLICY_SPECS = (
-    (r"SOFTWARE\Policies\Google\Chrome", "DefaultGeolocationSetting", winreg.REG_DWORD, 2),
-    (r"SOFTWARE\Policies\Google\Chrome", "WebRtcIPHandling", winreg.REG_SZ, "disable_non_proxied_udp"),
-    (r"SOFTWARE\Policies\Microsoft\Edge", "DefaultGeolocationSetting", winreg.REG_DWORD, 2),
-    (r"SOFTWARE\Policies\Microsoft\Edge", "WebRtcIPHandlingUrl", winreg.REG_SZ,
+    (r"SOFTWARE\Policies\Google\Chrome", "DefaultGeolocationSetting", _REG_DWORD, 2),
+    (r"SOFTWARE\Policies\Google\Chrome", "WebRtcIPHandling", _REG_SZ, "disable_non_proxied_udp"),
+    (r"SOFTWARE\Policies\Microsoft\Edge", "DefaultGeolocationSetting", _REG_DWORD, 2),
+    (r"SOFTWARE\Policies\Microsoft\Edge", "WebRtcIPHandlingUrl", _REG_SZ,
      '[{"handling":"disable_non_proxied_udp","url":"*"}]'),
-    (r"SOFTWARE\Policies\YandexBrowser", "DefaultGeolocationSetting", winreg.REG_SZ, "2"),
-    (r"SOFTWARE\Policies\YandexBrowser", "WebRtcIPHandling", winreg.REG_SZ, "disable_non_proxied_udp"),
+    (r"SOFTWARE\Policies\YandexBrowser", "DefaultGeolocationSetting", _REG_SZ, "2"),
+    (r"SOFTWARE\Policies\YandexBrowser", "WebRtcIPHandling", _REG_SZ, "disable_non_proxied_udp"),
 )
 
 
@@ -454,7 +463,7 @@ def ensure_icon_file() -> Path | None:
     here = Path(__file__).resolve().parent
     for src in (core.resource_dir() / "obhod.ico", here / "obhod.ico"):
         if src.is_file() and src.stat().st_size > 1000:
-            if not dest.is_file() or dest.stat().st_size != src.stat().st_size:
+            if not dest.is_file() or dest.read_bytes() != src.read_bytes():
                 shutil.copy2(src, dest)
             return dest
     return dest if dest.is_file() else None
@@ -473,7 +482,168 @@ def set_window_icon(root) -> None:
             pass
 
 
+def set_taskbar_identity() -> None:
+    fn = ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID
+    fn.argtypes = [wintypes.LPCWSTR]
+    fn("OBHOD.Client")
+
+
 def ssh_key_dir() -> Path:
     path = app_dir() / "keys"
     path.mkdir(exist_ok=True)
     return path
+
+
+# ─── autostart ────────────────────────────────────────────────
+
+_AUTOSTART_TASK = "OBHOD-Autostart"
+_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_RUN_VALUE = "OBHOD"
+
+
+def _autostart_command() -> str:
+    if is_frozen():
+        return f'"{Path(sys.executable).resolve()}"'
+    script = Path(sys.argv[0]).resolve()
+    return f'"{Path(sys.executable).resolve()}" "{script}"'
+
+
+def get_autostart() -> bool:
+    try:
+        res = run_hidden([system_exe("schtasks.exe"), "/Query", "/TN", _AUTOSTART_TASK], timeout=6)
+        if res.returncode == 0:
+            return True
+    except Exception:
+        pass
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_QUERY_VALUE) as key:
+            val, _ = winreg.QueryValueEx(key, _RUN_VALUE)
+            return bool(val)
+    except OSError:
+        return False
+
+
+def set_autostart(enabled: bool) -> None:
+    if enabled:
+        cmd = _autostart_command()
+        if is_admin():
+            res = run_hidden([
+                system_exe("schtasks.exe"), "/Create", "/F",
+                "/TN", _AUTOSTART_TASK,
+                "/SC", "ONLOGON",
+                "/RL", "HIGHEST",
+                "/TR", cmd,
+            ], timeout=10)
+            if res.returncode == 0:
+                return
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, _RUN_VALUE, 0, winreg.REG_SZ, cmd)
+    else:
+        try:
+            run_hidden([system_exe("schtasks.exe"), "/Delete", "/F", "/TN", _AUTOSTART_TASK], timeout=8)
+        except Exception:
+            pass
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.DeleteValue(key, _RUN_VALUE)
+        except OSError:
+            pass
+
+
+# ─── kill switch ──────────────────────────────────────────────
+
+_KS_RULE = "OBHOD-KillSwitch"
+_KS_EXEMPT_NETS = (
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+)
+
+
+def compute_kill_switch_ranges(server_ip: str | None = None) -> list[str]:
+    """Return IPv4 CIDRs covering all public internet except LAN/loopback/TUN and server_ip."""
+    import ipaddress
+
+    exempt = [ipaddress.IPv4Network(cidr) for cidr in _KS_EXEMPT_NETS]
+    if server_ip:
+        try:
+            addr = ipaddress.ip_address(server_ip)
+            if isinstance(addr, ipaddress.IPv4Address):
+                exempt.append(ipaddress.IPv4Network(f"{addr}/32"))
+        except ValueError:
+            pass
+    remaining = [ipaddress.IPv4Network("0.0.0.0/0")]
+    for ex in exempt:
+        next_rem = []
+        for net in remaining:
+            if net.overlaps(ex):
+                if ex.subnet_of(net):
+                    next_rem.extend(net.address_exclude(ex))
+            else:
+                next_rem.append(net)
+        remaining = next_rem
+    return [str(n) for n in ipaddress.collapse_addresses(remaining)]
+
+
+def _physical_ipv4_addrs() -> list[str]:
+    import socket
+
+    addrs: list[str] = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip.startswith(("127.", "169.254.", "198.18.")) or ip in addrs:
+                continue
+            addrs.append(ip)
+    except OSError:
+        pass
+    return addrs
+
+
+def kill_switch_active() -> bool:
+    try:
+        res = run_hidden([system_exe("netsh.exe"), "advfirewall", "firewall", "show", "rule", f"name={_KS_RULE}"], timeout=6)
+        return res.returncode == 0 and _KS_RULE in (res.stdout or "")
+    except Exception:
+        return False
+
+
+def disable_kill_switch() -> None:
+    try:
+        run_hidden([system_exe("netsh.exe"), "advfirewall", "firewall", "delete", "rule", f"name={_KS_RULE}"], timeout=8)
+    except Exception:
+        pass
+
+
+def enable_kill_switch(server_ip: str | None = None) -> None:
+    if not is_admin():
+        raise RuntimeError("Kill Switch требует прав администратора")
+    disable_kill_switch()
+    local_ips = _physical_ipv4_addrs()
+    if not local_ips:
+        raise RuntimeError("Не удалось определить локальный сетевой интерфейс для Kill Switch")
+    remote_ranges = compute_kill_switch_ranges(server_ip)
+    res = run_hidden([
+        system_exe("netsh.exe"), "advfirewall", "firewall", "add", "rule",
+        f"name={_KS_RULE}",
+        "dir=out",
+        "action=block",
+        "profile=any",
+        "enable=yes",
+        f"localip={','.join(local_ips)}",
+        f"remoteip={','.join(remote_ranges)}",
+    ], timeout=12)
+    if res.returncode != 0:
+        raise RuntimeError((res.stderr or res.stdout or "Ошибка Windows Firewall").strip()[:300])
+
+
+def open_folder(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    os.startfile(str(path))
