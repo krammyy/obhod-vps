@@ -1,0 +1,8 @@
+OBHOD bundles unmodified OpenVPN 2.7.10 and TAP-Windows6 9.24.7 x64.
+OpenVPN and its third-party notices: license.txt in this directory.
+OpenVPN source: https://github.com/OpenVPN/openvpn/tree/v2.7.10
+Official Windows packaging and dependency source: https://github.com/OpenVPN/openvpn-build
+TAP-Windows6 source and licenses: https://github.com/OpenVPN/tap-windows6
+The official binary distributions used for this setup are:
+https://swupdate.openvpn.org/community/releases/OpenVPN-2.7.10-I001-amd64.msi
+https://build.openvpn.net/downloads/releases/tap-windows-9.24.7.zip

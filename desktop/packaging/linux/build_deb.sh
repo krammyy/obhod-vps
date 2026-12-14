@@ -11,7 +11,9 @@ PKG=$STAGE/obhod-vps_${VER}_amd64
 mkdir -p "$PKG/DEBIAN" "$PKG/opt/obhod-vps/lib" "$PKG/usr/bin" "$PKG/usr/share/applications" \
          "$PKG/usr/share/icons/hicolor/256x256/apps"
 
-install -m 644 obhod_app.py obhod_core.py obhod_linux.py obhod_gui.py obhod_provision.py obhod_icons.py obhod-icon.png \
+install -m 644 obhod_app.py obhod_core.py obhod_linux.py obhod_gui.py obhod_provision.py \
+    obhod_icons.py obhod_profiles.py obhod_shell.py obhod_awg.py obhod_openvpn.py \
+    obhod_net.py obhod_log.py obhod_failover.py obhod-theme.json obhod-icon.png obhod.ico \
     "$PKG/opt/obhod-vps/"
 if [ -f server.json ]; then
     install -m 644 server.json "$PKG/opt/obhod-vps/server.json"
@@ -31,8 +33,8 @@ chmod 755 "$PKG/usr/bin/obhod-vps"
 cat > "$PKG/usr/share/applications/obhod-vps.desktop" <<'DESK'
 [Desktop Entry]
 Type=Application
-Name=OBHOD VPS
-Comment=Быстрый обход через личный VPS
+Name=OBHOD
+Comment=Кроссплатформенный VPN-клиент OBHOD
 Exec=obhod-vps
 Icon=obhod-vps
 Terminal=false

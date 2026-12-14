@@ -22,3 +22,4 @@ _archive/
 *.log
 hs_err_pid*.log
 *.tmp
+.venv/
