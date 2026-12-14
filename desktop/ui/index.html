@@ -1,0 +1,1236 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OBHOD</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; }
+
+    .obhod-shell[data-theme="dark"] {
+      --o-bg: #000000;
+      --o-surface: #070707;
+      --o-surface-2: #101010;
+      --o-hover: #191919;
+      --o-border: #202020;
+      --o-border-strong: #3b3b3b;
+      --o-ink: #ffffff;
+      --o-ink-2: #bdbdbd;
+      --o-muted: #707070;
+      --o-inv-bg: #ffffff;
+      --o-inv-ink: #000000;
+      --o-track: #1c1c1c;
+      --o-grid: #151515;
+    }
+    .obhod-shell[data-theme="light"] {
+      --o-bg: #f5f5f3;
+      --o-surface: #ffffff;
+      --o-surface-2: #efefec;
+      --o-hover: #e7e7e3;
+      --o-border: #dcdcd6;
+      --o-border-strong: #b4b4ac;
+      --o-ink: #0e0e0e;
+      --o-ink-2: #3a3a3a;
+      --o-muted: #6c6c68;
+      --o-inv-bg: #111111;
+      --o-inv-ink: #ffffff;
+      --o-track: #d6d6d0;
+      --o-grid: #e8e8e4;
+    }
+    .obhod-shell[data-theme="graphite"] {
+      --o-bg: #1a1a1c;
+      --o-surface: #222225;
+      --o-surface-2: #2b2b2f;
+      --o-hover: #343439;
+      --o-border: #3a3a40;
+      --o-border-strong: #54545c;
+      --o-ink: #ececef;
+      --o-ink-2: #c4c4ca;
+      --o-muted: #8b8b94;
+      --o-inv-bg: #ececef;
+      --o-inv-ink: #1a1a1c;
+      --o-track: #35353b;
+      --o-grid: #2f2f35;
+    }
+
+    .obhod-shell {
+      --o-font-sans: "PT Sans", "Golos Text", "Segoe UI", "DejaVu Sans", sans-serif;
+      --o-font-mono: "JetBrains Mono", "FiraCode Nerd Font Mono", "DejaVu Sans Mono", monospace;
+      background: var(--o-bg);
+      color: var(--o-ink);
+      font-family: var(--o-font-sans);
+      font-size: 13px;
+      line-height: 1.45;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      transition: background 0.16s ease, color 0.16s ease;
+      user-select: none;
+    }
+    input, textarea, select, .selectable { user-select: text; }
+
+    .o-mono { font-family: var(--o-font-mono); font-variant-numeric: tabular-nums; }
+    .o-muted { color: var(--o-muted); }
+    .o-ink-2 { color: var(--o-ink-2); }
+    .hidden { display: none !important; }
+
+    .o-btn, .o-btn-inv {
+      font-family: inherit;
+      font-size: 12px;
+      border-radius: 3px;
+      padding: 6px 11px;
+      cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+    }
+    .o-btn {
+      background: var(--o-surface-2);
+      color: var(--o-ink);
+      border: 1px solid var(--o-border);
+    }
+    .o-btn:hover { background: var(--o-hover); border-color: var(--o-border-strong); }
+    .o-btn:disabled { opacity: 0.5; cursor: default; }
+    .o-btn-inv {
+      background: var(--o-inv-bg);
+      color: var(--o-inv-ink);
+      border: 1px solid var(--o-inv-bg);
+      font-weight: 600;
+    }
+    .o-btn-inv:hover { opacity: 0.88; }
+    .o-btn-sm { padding: 4px 9px; font-size: 11px; }
+
+    .o-input {
+      font-family: inherit;
+      font-size: 12px;
+      background: var(--o-surface-2);
+      color: var(--o-ink);
+      border: 1px solid var(--o-border);
+      border-radius: 3px;
+      padding: 6px 9px;
+      outline: none;
+    }
+    .o-input:focus { border-color: var(--o-ink); }
+    select.o-input option { background: var(--o-surface); color: var(--o-ink); }
+
+    .o-switch {
+      width: 38px;
+      height: 20px;
+      border-radius: 999px;
+      background: var(--o-track);
+      border: 1px solid var(--o-border-strong);
+      position: relative;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease;
+      flex-shrink: 0;
+    }
+    .o-switch::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 14px;
+      height: 14px;
+      border-radius: 999px;
+      background: var(--o-muted);
+      transition: transform 0.15s ease, background 0.15s ease;
+    }
+    .o-switch[data-on="true"] {
+      background: var(--o-inv-bg);
+      border-color: var(--o-inv-bg);
+    }
+    .o-switch[data-on="true"]::after {
+      transform: translateX(18px);
+      background: var(--o-inv-ink);
+    }
+
+    /* Seamless frameless top strip (no OS titlebar icon/text) */
+    .win-strip {
+      background: var(--o-bg);
+      padding: 4px 8px 0;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 2px;
+      flex-shrink: 0;
+      min-height: 28px;
+    }
+    .win-btn {
+      width: 34px;
+      height: 24px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: transparent;
+      color: var(--o-muted);
+      border: 0;
+      border-radius: 3px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .win-btn:hover { background: var(--o-hover); color: var(--o-ink); }
+    .app-header {
+      background: var(--o-bg);
+      padding: 4px 20px 6px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+    .brand { display: flex; align-items: center; gap: 14px; min-width: 0; }
+    .brand-logo {
+      width: 52px;
+      height: 52px;
+      border-radius: 6px;
+      object-fit: cover;
+      flex-shrink: 0;
+    }
+    .brand-row { display: flex; align-items: center; gap: 8px; }
+    .brand-title { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; line-height: 1; }
+    .apps-box {
+      background: var(--o-surface-2);
+      border: 1px solid var(--o-border);
+      border-radius: 3px;
+      padding: 8px;
+      min-height: 44px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    .app-chip {
+      background: var(--o-surface);
+      border: 1px solid var(--o-border);
+      border-radius: 3px;
+      padding: 3px 7px;
+      font-family: var(--o-font-mono);
+      font-size: 11px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .app-chip button {
+      background: none;
+      border: 0;
+      color: var(--o-muted);
+      cursor: pointer;
+      padding: 0;
+      font-size: 11px;
+    }
+    .app-chip button:hover { color: var(--o-ink); }
+    .badge {
+      font-family: var(--o-font-mono);
+      font-size: 10px;
+      padding: 2px 6px;
+      border-radius: 2px;
+      border: 1px solid var(--o-border);
+      background: var(--o-surface-2);
+      color: var(--o-muted);
+    }
+    .badge-inv {
+      background: var(--o-inv-bg);
+      color: var(--o-inv-ink);
+      border-color: var(--o-inv-bg);
+      font-weight: 600;
+    }
+    .header-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+
+    /* Main scroll container */
+    .page {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px;
+      max-width: 1280px;
+      width: 100%;
+      margin: 0 auto;
+    }
+    .stack { display: flex; flex-direction: column; gap: 16px; }
+
+    /* Telemetry banner */
+    .telemetry-box {
+      background: var(--o-surface-2);
+      border: 1px solid var(--o-border);
+      border-radius: 4px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .telemetry-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .telemetry-left { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--o-ink); display: inline-block; }
+
+    /* Section header */
+    .sec-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .sec-title { font-size: 14px; font-weight: 600; margin: 0; }
+    .sec-sub { font-size: 12px; color: var(--o-muted); margin: 2px 0 0; }
+    .row-actions { display: flex; align-items: center; gap: 8px; }
+
+    /* VPN cards */
+    .vpn-list { display: flex; flex-direction: column; gap: 10px; }
+    .vpn-card {
+      background: var(--o-surface);
+      border: 1px solid var(--o-border);
+      border-radius: 4px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+    .vpn-card[data-on="true"] { background: var(--o-surface-2); border-color: var(--o-border-strong); }
+    .vpn-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+    .vpn-meta { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px; }
+    .vpn-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+    .vpn-name { font-size: 14px; font-weight: 600; }
+    .vpn-right { display: flex; align-items: center; gap: 12px; flex-shrink: 0; }
+    .vpn-bottom {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 10px;
+      border-top: 1px solid var(--o-border);
+    }
+    .backup-row { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 220px; }
+    .backup-row select { flex: 1; max-width: 300px; }
+
+    /* Settings 2-column layout */
+    .settings-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+      align-items: stretch;
+    }
+    @media (max-width: 820px) {
+      .settings-grid { grid-template-columns: 1fr; }
+    }
+    .panel {
+      background: var(--o-surface-2);
+      border: 1px solid var(--o-border);
+      border-radius: 4px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .panel-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--o-border);
+      margin: 0;
+    }
+    .setting-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .setting-row-sep { padding-top: 12px; border-top: 1px solid var(--o-border); }
+    .setting-label { font-size: 12px; font-weight: 600; }
+    .setting-desc { font-size: 11px; color: var(--o-muted); margin-top: 2px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+    .flex-row { display: flex; align-items: center; gap: 6px; }
+    .log-box {
+      background: var(--o-surface);
+      border: 1px solid var(--o-border);
+      border-radius: 3px;
+      padding: 12px;
+      font-family: var(--o-font-mono);
+      font-size: 11px;
+      line-height: 1.5;
+      flex: 1;
+      min-height: 440px;
+      max-height: 620px;
+      overflow-y: auto;
+      user-select: text;
+    }
+    .update-card {
+      background: var(--o-surface);
+      border: 1px solid var(--o-border);
+      border-radius: 3px;
+      padding: 10px 12px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    /* Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      background: rgba(0, 0, 0, 0.68);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .modal {
+      background: var(--o-surface);
+      border: 1px solid var(--o-border-strong);
+      border-radius: 5px;
+      width: 100%;
+      max-width: 560px;
+      max-height: 90vh;
+      overflow-y: auto;
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--o-border);
+    }
+    .mode-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .hint-box {
+      background: var(--o-surface-2);
+      border: 1px solid var(--o-border);
+      border-radius: 3px;
+      padding: 10px;
+      font-size: 11px;
+      color: var(--o-muted);
+    }
+    .toast {
+      position: fixed;
+      bottom: 16px;
+      right: 16px;
+      z-index: 60;
+      background: var(--o-inv-bg);
+      color: var(--o-inv-ink);
+      padding: 8px 14px;
+      border-radius: 3px;
+      font-size: 12px;
+      font-weight: 600;
+      max-width: 380px;
+    }
+
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-thumb { background: var(--o-border-strong); border-radius: 3px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+  </style>
+</head>
+<body>
+<div id="shell" class="obhod-shell" data-theme="dark">
+
+  <!-- Seamless frameless window drag bar (only visible on frameless Windows build) -->
+  <div id="winStrip" class="win-strip pywebview-drag-region hidden">
+    <button class="win-btn" title="Свернуть" onclick="winMinimize()">─</button>
+    <button class="win-btn" title="Развернуть" onclick="winMaximize()">□</button>
+    <button class="win-btn" title="Свернуть в трей" onclick="winClose()">✕</button>
+  </div>
+
+  <!-- Top App Bar -->
+  <header class="app-header pywebview-drag-region">
+    <div class="brand">
+      <img src="obhod-icon.png" alt="OBHOD" class="brand-logo" />
+      <div style="min-width: 0;">
+        <div class="brand-row">
+          <span class="brand-title">OBHOD</span>
+          <span id="appVersionBadge" class="badge">v3.0.0</span>
+        </div>
+        <div id="headerSummary" class="o-muted" style="font-size: 12px; margin-top: 2px;">Загрузка…</div>
+      </div>
+    </div>
+
+    <div class="header-actions">
+      <button id="btnHeaderSettings" class="o-btn" style="font-weight: 600;">Настройки</button>
+    </div>
+  </header>
+
+  <!-- ════════ PAGE 1: MAIN ════════ -->
+  <main id="page-main" class="page">
+    <div class="stack">
+      <!-- TOP: Live Network Telemetry -->
+      <section class="telemetry-box">
+        <div class="telemetry-head">
+          <div class="telemetry-left">
+            <span id="liveDot" class="dot"></span>
+            <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;">Телеметрия сети</span>
+            <span id="telemetryHeadline" class="o-mono" style="font-weight: 700;">—</span>
+            <span id="telemetrySub" class="o-mono o-muted" style="font-size: 12px;">Измерение…</span>
+          </div>
+          <span id="telemetryActiveTag" class="o-mono o-muted" style="font-size: 11px;">TUN выкл</span>
+        </div>
+        <canvas id="pingCanvas" height="84" style="width: 100%; display: block;"></canvas>
+      </section>
+
+      <!-- VPN List -->
+      <section class="stack" style="gap: 12px;">
+        <div class="sec-head">
+          <h2 class="sec-title">Список VPN</h2>
+          <div class="row-actions">
+            <button id="btnPingAll" class="o-btn">Пинг всех</button>
+            <button class="o-btn-inv" onclick="openEditor(null)">+ Добавить VPN</button>
+          </div>
+        </div>
+        <div id="vpnList" class="vpn-list"></div>
+      </section>
+    </div>
+  </main>
+
+  <!-- ════════ PAGE 2: SETTINGS ════════ -->
+  <main id="page-settings" class="page hidden">
+    <div class="stack">
+      <div class="sec-head" style="padding-bottom: 10px; border-bottom: 1px solid var(--o-border);">
+        <div>
+          <h2 class="sec-title" style="font-size: 16px;">Настройки OBHOD</h2>
+          <p class="sec-sub">Безопасность, поведение при сбоях, тема, логи и автообновление.</p>
+        </div>
+        <button class="o-btn-inv" onclick="saveSettings()">Сохранить настройки</button>
+      </div>
+
+      <div class="settings-grid">
+        <!-- Left column -->
+        <div class="panel">
+          <h3 class="panel-title">Общие и сеть</h3>
+
+          <div style="display: flex; flex-direction: column; gap: 6px;">
+            <div class="setting-label">Тема оформления</div>
+            <div class="grid-3">
+              <button class="o-btn theme-btn" data-theme-btn="dark">Тёмная</button>
+              <button class="o-btn theme-btn" data-theme-btn="light">Светлая</button>
+              <button class="o-btn theme-btn" data-theme-btn="graphite">Графит</button>
+            </div>
+          </div>
+
+          <div class="setting-row setting-row-sep">
+            <div>
+              <div class="setting-label">Kill Switch (Firewall / nftables)</div>
+              <div class="setting-desc">Блокирует утечку трафика при обрыве, оставляя доступ к локальной сети.</div>
+            </div>
+            <div id="swKillSwitch" class="o-switch" data-on="false"></div>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Автовозврат на основной VPN</div>
+              <div class="setting-desc">Возвращать трафик с резервного на основной, когда он снова доступен.</div>
+            </div>
+            <div id="swAutoReturn" class="o-switch" data-on="true"></div>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Автозапуск с системой</div>
+              <div class="setting-desc">Запускать OBHOD автоматически при входе в ОС.</div>
+            </div>
+            <div id="swAutostart" class="o-switch" data-on="false"></div>
+          </div>
+
+          <div class="setting-row setting-row-sep">
+            <div>
+              <div class="setting-label">Режим диагностики (расширенные логи)</div>
+              <div class="setting-desc">Пишет подробный debug ядра, разбор SNI/DNS, решения маршрутов и каждый замер RTT.</div>
+            </div>
+            <div id="swDiag" class="o-switch" data-on="false"></div>
+          </div>
+
+          <div class="setting-row-sep" style="display: flex; flex-direction: column; gap: 6px;">
+            <label class="o-muted" style="font-size: 11px;">Папка сохранения логов</label>
+            <div class="flex-row">
+              <input id="logDirInput" type="text" class="o-input o-mono" style="flex: 1;" />
+              <button class="o-btn" onclick="pickLogDir()">Выбрать…</button>
+              <button class="o-btn" onclick="openLogDir()">Открыть</button>
+            </div>
+          </div>
+
+          <div class="grid-3 setting-row-sep">
+            <div>
+              <label class="o-muted" style="font-size: 11px; display: block; margin-bottom: 4px;">DNS (DoH)</label>
+              <input id="optDoh" type="text" value="1.1.1.1" class="o-input o-mono" style="width: 100%;" />
+            </div>
+            <div>
+              <label class="o-muted" style="font-size: 11px; display: block; margin-bottom: 4px;">MTU туннеля</label>
+              <input id="optMtu" type="text" value="1400" class="o-input o-mono" style="width: 100%;" />
+            </div>
+            <div>
+              <label class="o-muted" style="font-size: 11px; display: block; margin-bottom: 4px;">Порог сбоев</label>
+              <input id="optThreshold" type="text" value="3" class="o-input o-mono" style="width: 100%;" />
+            </div>
+          </div>
+
+          <!-- GitHub Auto-Update -->
+          <div class="setting-row-sep" style="display: flex; flex-direction: column; gap: 10px;">
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">Автообновление с GitHub</div>
+                <div class="setting-desc">Проверять релизы <span class="o-mono">krammyy/obhod-vps</span> при запуске.</div>
+              </div>
+              <div id="swAutoUpdate" class="o-switch" data-on="true"></div>
+            </div>
+            <div class="update-card">
+              <div>
+                <span id="updateCurVer" class="o-mono" style="font-weight: 700;">v3.0.0</span>
+                <span id="updateStatus" class="o-muted" style="margin-left: 8px; font-size: 12px;">Актуальная версия</span>
+              </div>
+              <button id="btnCheckUpdate" class="o-btn o-btn-sm" onclick="checkUpdates()">Проверить обновления</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right column: Tall live journal -->
+        <div class="panel">
+          <div style="display: flex; align-items: center; justify-content: space-between; padding-bottom: 8px; border-bottom: 1px solid var(--o-border);">
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <h3 class="panel-title" style="border: 0; padding: 0;">Журнал</h3>
+              <span id="diagBadge" class="badge">СТАНДАРТ</span>
+            </div>
+            <button class="o-btn o-btn-sm" onclick="clearLog()">Очистить</button>
+          </div>
+          <div id="consoleLog" class="log-box"></div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- ═══ MODAL: ADD / EDIT VPN ═══ -->
+  <div id="editorModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <strong id="editorTitle" style="font-size: 14px;">Добавить VPN</strong>
+        <button class="o-btn o-btn-sm" onclick="closeEditor()">✕</button>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 10px;">
+        <div class="o-muted" style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em;">1. Данные подключения</div>
+        <div class="grid-2">
+          <div>
+            <label class="o-muted" style="font-size: 11px; display: block; margin-bottom: 4px;">Название</label>
+            <input id="edName" type="text" class="o-input" style="width: 100%;" placeholder="например: Нидерланды · YouTube" />
+          </div>
+          <div>
+            <label class="o-muted" style="font-size: 11px; display: block; margin-bottom: 4px;">Протокол</label>
+            <select id="edProto" class="o-input" style="width: 100%;">
+              <option value="auto">Автоопределение по ссылке / конфигу</option>
+              <option value="VPS">VPS</option>
+              <option value="VLESS Reality">VLESS Reality / TLS</option>
+              <option value="WireGuard">WireGuard</option>
+              <option value="AmneziaWG">AmneziaWG (.conf)</option>
+              <option value="OpenVPN">OpenVPN (.ovpn)</option>
+              <option value="Hysteria2">Hysteria2</option>
+              <option value="Shadowsocks">Shadowsocks</option>
+              <option value="TUIC">TUIC v5</option>
+              <option value="VMess">VMess</option>
+              <option value="Trojan">Trojan</option>
+            </select>
+          </div>
+        </div>
+        <div id="edConfigWrap">
+          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px;">
+            <label class="o-muted" style="font-size: 11px;">Ссылка (vless://, hy2://, wg://, tuic://, vmess://, obhod://, https://) или конфиг</label>
+            <button class="o-btn o-btn-sm" onclick="importFromFile()">Из файла…</button>
+          </div>
+          <textarea id="edConfig" rows="4" class="o-input o-mono" style="width: 100%; resize: vertical;"
+                    placeholder="Вставь ссылку, подписку или текст .conf / .ovpn"></textarea>
+        </div>
+        <div id="edVpsWrap" class="hidden" style="display: flex; flex-direction: column; gap: 8px;">
+          <div class="grid-2">
+            <div>
+              <label class="o-muted" style="font-size: 11px; display: block; margin-bottom: 4px;">Адрес сервера (IP или домен)</label>
+              <input id="edVpsHost" type="text" class="o-input o-mono" style="width: 100%;" placeholder="203.0.113.10" />
+            </div>
+            <div>
+              <label class="o-muted" style="font-size: 11px; display: block; margin-bottom: 4px;">SSH-порт</label>
+              <input id="edVpsPort" type="text" value="22" class="o-input o-mono" style="width: 100%;" />
+            </div>
+          </div>
+          <div class="grid-2">
+            <div>
+              <label class="o-muted" style="font-size: 11px; display: block; margin-bottom: 4px;">Пользователь</label>
+              <input id="edVpsUser" type="text" value="root" class="o-input o-mono" style="width: 100%;" />
+            </div>
+            <div>
+              <label class="o-muted" style="font-size: 11px; display: block; margin-bottom: 4px;">Пароль SSH</label>
+              <input id="edVpsPass" type="password" class="o-input o-mono" style="width: 100%;" placeholder="пароль от VPS" />
+            </div>
+          </div>
+          <div class="hint-box">
+            OBHOD подключится к VPS по SSH, сам установит и настроит sing-box (Hysteria2 + Shadowsocks) и добавит сервер в список.
+          </div>
+        </div>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 10px; padding-top: 12px; border-top: 1px solid var(--o-border);">
+        <div class="o-muted" style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em;">2. Что идёт через этот VPN</div>
+        <div class="mode-grid">
+          <button type="button" class="ed-mode-btn o-btn" data-mode="all">Весь трафик</button>
+          <button type="button" class="ed-mode-btn o-btn" data-mode="except">Всё кроме…</button>
+          <button type="button" class="ed-mode-btn o-btn" data-mode="only">Только указанное</button>
+        </div>
+        <div id="edRulesWrap" style="display: flex; flex-direction: column; gap: 10px;">
+          <div style="display: flex; flex-direction: column; gap: 4px;">
+            <label id="edRulesLabel" class="o-muted" style="font-size: 11px;">Домены и IP/CIDR (по одному в строке)</label>
+            <textarea id="edRules" rows="3" class="o-input o-mono" style="width: 100%; resize: vertical;"
+                      placeholder="youtube.com&#10;googlevideo.com&#10;10.20.0.0/16"></textarea>
+          </div>
+          <div style="display: flex; flex-direction: column; gap: 4px;">
+            <div style="display: flex; align-items: center; justify-content: space-between;">
+              <label class="o-muted" style="font-size: 11px;">Приложения</label>
+              <span id="edAppsCount" class="o-mono o-muted" style="font-size: 10px;">0 выбрано</span>
+            </div>
+            <div id="edAppsList" class="apps-box"></div>
+          </div>
+        </div>
+      </div>
+
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 10px; border-top: 1px solid var(--o-border);">
+        <button id="btnPickApp" type="button" class="o-btn" onclick="pickApp()">Выбрать приложение</button>
+        <div style="display: flex; align-items: center; gap: 8px; margin-left: auto;">
+          <button class="o-btn" onclick="closeEditor()">Отмена</button>
+          <button id="btnSaveEditor" class="o-btn-inv" onclick="saveEditor()">Сохранить</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+</div>
+
+<script>
+  let state = {
+    version: "3.0.0",
+    vpns: [],
+    options: {},
+    log_dir: "",
+    telemetry: { history: [], current: null, avg: null, jitter: null, loss: null, status: "Измерение…" },
+    logs: [],
+    overrides: {},
+  };
+  let currentPage = "main";
+  let editingId = null;
+  let editorMode = "all";
+  let editorApps = [];
+  let toastTimer = null;
+
+  const shell = document.getElementById("shell");
+  const api = () => window.pywebview && window.pywebview.api;
+
+  function showToast(msg) {
+    const t = document.getElementById("toast");
+    t.textContent = msg;
+    t.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.add("hidden"), 3200);
+  }
+
+  function applyTheme(theme) {
+    const t = (theme === "light" || theme === "graphite") ? theme : "dark";
+    shell.dataset.theme = t;
+    document.querySelectorAll(".theme-btn").forEach(b => {
+      const act = b.dataset.themeBtn === t;
+      b.className = (act ? "o-btn-inv" : "o-btn") + " theme-btn";
+    });
+    drawGraph();
+  }
+
+  window.winMinimize = () => api() && api().window_minimize();
+  window.winMaximize = () => api() && api().window_maximize();
+  window.winClose = () => api() && api().window_close();
+
+  function modeBadge(m) {
+    return m === "only" ? "ТОЛЬКО" : (m === "except" ? "ВСЁ КРОМЕ" : "ВСЁ");
+  }
+
+  function modeSummary(v) {
+    const r = v.rules || [];
+    if (v.mode === "all") return "Весь трафик (если не перехвачен более точным VPN)";
+    if (v.mode === "except") return r.length ? `Всё кроме: ${r.slice(0, 4).join(", ")}${r.length > 4 ? " +" + (r.length - 4) : ""}` : "Всё кроме (список пуст)";
+    return r.length ? `Только: ${r.slice(0, 4).join(", ")}${r.length > 4 ? " +" + (r.length - 4) : ""}` : "Только указанное (список пуст)";
+  }
+
+  function renderHeader() {
+    document.getElementById("appVersionBadge").textContent = "v" + (state.version || "3.0.0");
+    document.getElementById("updateCurVer").textContent = "v" + (state.version || "3.0.0");
+    const active = state.vpns.filter(v => v.enabled);
+    const onBak = active.filter(v => state.overrides && state.overrides[v.id]);
+    document.getElementById("headerSummary").textContent = active.length
+      ? `Активно ${active.length} VPN (${active.map(v => v.name).join(" + ")})${onBak.length ? " · резерв: " + onBak.length : ""}`
+      : "Все VPN выключены · трафик идёт напрямую";
+    document.getElementById("telemetryActiveTag").textContent = active.length
+      ? `TUN obh0 · активно ${active.length}`
+      : "TUN выкл";
+    document.getElementById("liveDot").style.opacity = active.length ? "1" : "0.25";
+
+    const btn = document.getElementById("btnHeaderSettings");
+    const inSet = currentPage === "settings";
+    btn.className = inSet ? "o-btn-inv" : "o-btn";
+    btn.textContent = inSet ? "← Главная" : "Настройки";
+  }
+
+  function renderTelemetry() {
+    const t = state.telemetry || {};
+    document.getElementById("telemetryHeadline").textContent = t.current == null ? "—" : `${t.current} мс`;
+    const avg = t.avg == null ? "—" : `${t.avg} мс`;
+    const jit = t.jitter == null ? "—" : `±${t.jitter} мс`;
+    const loss = t.loss == null ? "—" : `${t.loss}%`;
+    document.getElementById("telemetrySub").textContent = `ср. ${avg} · ${jit} · потери ${loss} · ${t.status || "Измерение…"}`;
+    drawGraph();
+  }
+
+  function drawGraph() {
+    const canvas = document.getElementById("pingCanvas");
+    if (!canvas || currentPage !== "main") return;
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth || 500;
+    const h = 84;
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    const ctx = canvas.getContext("2d");
+    ctx.scale(dpr, dpr);
+
+    const cs = getComputedStyle(shell);
+    const grid = cs.getPropertyValue("--o-grid").trim();
+    const ink = cs.getPropertyValue("--o-ink").trim();
+    const muted = cs.getPropertyValue("--o-muted").trim();
+
+    ctx.clearRect(0, 0, w, h);
+    ctx.strokeStyle = grid;
+    ctx.lineWidth = 1;
+    for (let y = 18; y < h; y += 22) {
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+    }
+
+    const hist = (state.telemetry && state.telemetry.history) || [];
+    const vals = hist.filter(x => x != null);
+    if (!vals.length) return;
+    const maxV = Math.max(50, ...vals) * 1.15;
+    const step = w / Math.max(1, hist.length - 1);
+
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 1.75;
+    let started = false;
+    let lastPt = null;
+    ctx.beginPath();
+    hist.forEach((v, i) => {
+      if (v == null) { started = false; return; }
+      const x = i * step;
+      const y = h - 10 - (v / maxV) * (h - 22);
+      if (!started) { ctx.moveTo(x, y); started = true; } else { ctx.lineTo(x, y); }
+      lastPt = [x, y];
+    });
+    ctx.stroke();
+
+    if (lastPt) {
+      ctx.fillStyle = ink;
+      ctx.beginPath(); ctx.arc(lastPt[0], lastPt[1], 3, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.fillStyle = muted;
+    ctx.font = "10px monospace";
+    ctx.fillText(Math.round(maxV) + " ms", 4, 11);
+  }
+
+  function renderVpnList() {
+    const list = document.getElementById("vpnList");
+    list.innerHTML = "";
+    if (!state.vpns.length) {
+      list.innerHTML = `<div class="telemetry-box" style="text-align: center; padding: 32px; color: var(--o-muted);">VPN пока не добавлены. Нажми «+ Добавить VPN», чтобы вставить ссылку, подписку или конфиг.</div>`;
+      return;
+    }
+
+    const byId = Object.fromEntries(state.vpns.map(v => [v.id, v]));
+    state.vpns.forEach(v => {
+      const bak = v.backup_id ? byId[v.backup_id] : null;
+      const activeBakId = state.overrides && state.overrides[v.id];
+      const activeBak = activeBakId ? byId[activeBakId] : null;
+
+      const bakOpts = `<option value="">Без резерва</option>` +
+        state.vpns.filter(x => x.id !== v.id).map(x =>
+          `<option value="${x.id}" ${x.id === v.backup_id ? "selected" : ""}>${escapeHtml(x.name)} (${escapeHtml(x.proto)}${x.rtt != null ? " · " + x.rtt + " мс" : ""})</option>`
+        ).join("");
+
+      const statusBadge = !v.enabled
+        ? `<span class="badge">ВЫКЛ</span>`
+        : (activeBak
+            ? `<span class="badge badge-inv">РЕЗЕРВ: ${escapeHtml(activeBak.name)}</span>`
+            : `<span class="badge badge-inv">ВКЛ</span>`);
+
+      const card = document.createElement("div");
+      card.className = "vpn-card";
+      card.dataset.on = String(!!v.enabled);
+      card.innerHTML = `
+        <div class="vpn-top">
+          <div class="vpn-meta">
+            <div class="vpn-title-row">
+              <span class="vpn-name">${escapeHtml(v.name)}</span>
+              <span class="badge">${escapeHtml(v.proto)}</span>
+              <span class="badge">${modeBadge(v.mode)}</span>
+              ${statusBadge}
+            </div>
+            <div class="o-ink-2" style="font-size: 12px;">${escapeHtml(modeSummary(v))}</div>
+            <div class="o-muted o-mono" style="font-size: 11px;">
+              ${escapeHtml(v.host || "")}${activeBak ? " → резерв " + escapeHtml(activeBak.host || activeBak.name) : ""}
+            </div>
+          </div>
+          <div class="vpn-right">
+            <span class="o-mono ${v.enabled ? '' : 'o-muted'}" style="font-size: 12px;">${v.rtt != null ? v.rtt + " мс" : "—"}</span>
+            <div class="o-switch" data-on="${!!v.enabled}" data-toggle="${v.id}"></div>
+          </div>
+        </div>
+
+        <div class="vpn-bottom">
+          <div class="backup-row">
+            <span class="o-muted" style="font-size: 11px; flex-shrink: 0;">Резервный:</span>
+            <select class="o-input" data-backup="${v.id}">${bakOpts}</select>
+            ${v.backup_id ? `<button class="o-btn o-btn-sm" data-fail="${v.id}">${activeBak ? "Восст." : "Тест сбоя"}</button>` : ""}
+          </div>
+          <div class="row-actions">
+            <button class="o-btn o-btn-sm" data-edit="${v.id}">Редактировать</button>
+            <button class="o-btn o-btn-sm o-muted" data-del="${v.id}">Удалить</button>
+          </div>
+        </div>
+      `;
+
+      card.querySelector(`[data-toggle="${v.id}"]`).addEventListener("click", async () => {
+        if (!api()) return;
+        const res = await api().toggle_vpn(v.id, !v.enabled);
+        if (res && res.error) showToast(res.error);
+        await refreshState();
+      });
+
+      card.querySelector(`[data-backup="${v.id}"]`).addEventListener("change", async e => {
+        if (!api()) return;
+        await api().set_backup(v.id, e.target.value);
+        await refreshState();
+      });
+
+      const failBtn = card.querySelector(`[data-fail="${v.id}"]`);
+      if (failBtn) {
+        failBtn.addEventListener("click", async () => {
+          if (!api()) return;
+          const res = await api().toggle_failover_test(v.id);
+          if (res && res.message) showToast(res.message);
+          await refreshState();
+        });
+      }
+
+      card.querySelector(`[data-edit="${v.id}"]`).addEventListener("click", () => openEditor(v.id));
+      card.querySelector(`[data-del="${v.id}"]`).addEventListener("click", async () => {
+        if (!api()) return;
+        const res = await api().delete_vpn(v.id);
+        if (res && res.error) showToast(res.error);
+        await refreshState();
+      });
+
+      list.appendChild(card);
+    });
+  }
+
+  function renderSettings() {
+    const o = state.options || {};
+    document.getElementById("swKillSwitch").dataset.on = String(!!o.kill_switch);
+    document.getElementById("swAutoReturn").dataset.on = String(o.auto_return !== false);
+    document.getElementById("swAutostart").dataset.on = String(!!o.autostart);
+    const diag = o.log_level === "diagnostic";
+    document.getElementById("swDiag").dataset.on = String(diag);
+    document.getElementById("swAutoUpdate").dataset.on = String(o.auto_update !== false);
+    document.getElementById("optDoh").value = o.doh_server || "1.1.1.1";
+    document.getElementById("optMtu").value = String(o.mtu || 1400);
+    document.getElementById("optThreshold").value = String(o.failover_threshold || 3);
+    document.getElementById("logDirInput").value = state.log_dir || "";
+
+    const badge = document.getElementById("diagBadge");
+    badge.textContent = diag ? "ДИАГНОСТИКА (DEBUG)" : "СТАНДАРТ";
+    badge.className = diag ? "badge badge-inv" : "badge";
+  }
+
+  function renderLogs() {
+    const box = document.getElementById("consoleLog");
+    const diag = (state.options || {}).log_level === "diagnostic";
+    const visible = (state.logs || []).filter(e => diag || e.level !== "NET");
+    box.innerHTML = visible.map(e =>
+      `<div><span class="o-muted">[${escapeHtml(e.time)}] [${escapeHtml(e.level)}]</span> ${escapeHtml(e.msg)}</div>`
+    ).join("") || `<div class="o-muted">Журнал пуст.</div>`;
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function escapeHtml(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  async function refreshState() {
+    if (!api()) return;
+    state = await api().get_state();
+    document.getElementById("winStrip").classList.toggle("hidden", !state.frameless);
+    applyTheme((state.options || {}).theme || "dark");
+    renderHeader();
+    renderTelemetry();
+    renderVpnList();
+    renderSettings();
+    renderLogs();
+  }
+
+  // ── Page & Controls ─────────────────────────────────────────
+  window.setPage = page => {
+    currentPage = page;
+    document.getElementById("page-main").classList.toggle("hidden", page !== "main");
+    document.getElementById("page-settings").classList.toggle("hidden", page !== "settings");
+    renderHeader();
+    if (page === "main") setTimeout(drawGraph, 20);
+    if (page === "settings") renderLogs();
+  };
+
+  document.getElementById("btnHeaderSettings").addEventListener("click", () => {
+    setPage(currentPage === "settings" ? "main" : "settings");
+  });
+
+  document.querySelectorAll(".theme-btn").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const next = btn.dataset.themeBtn;
+      applyTheme(next);
+      if (api()) await api().set_theme(next);
+    });
+  });
+
+  window.addEventListener("keydown", async e => {
+    if (e.key === "F11") {
+      e.preventDefault();
+      if (api()) await api().toggle_fullscreen();
+    }
+  });
+
+  ["swKillSwitch", "swAutoReturn", "swAutostart", "swDiag", "swAutoUpdate"].forEach(id => {
+    document.getElementById(id).addEventListener("click", function () {
+      this.dataset.on = this.dataset.on === "true" ? "false" : "true";
+      if (id === "swDiag") saveSettings();
+    });
+  });
+
+  window.saveSettings = async () => {
+    if (!api()) return;
+    const payload = {
+      kill_switch: document.getElementById("swKillSwitch").dataset.on === "true",
+      auto_return: document.getElementById("swAutoReturn").dataset.on === "true",
+      autostart: document.getElementById("swAutostart").dataset.on === "true",
+      diagnostic: document.getElementById("swDiag").dataset.on === "true",
+      auto_update: document.getElementById("swAutoUpdate").dataset.on === "true",
+      log_dir: document.getElementById("logDirInput").value.trim(),
+      doh_server: document.getElementById("optDoh").value.trim(),
+      mtu: document.getElementById("optMtu").value.trim(),
+      failover_threshold: document.getElementById("optThreshold").value.trim(),
+    };
+    const res = await api().save_settings(payload);
+    if (res && res.error) showToast(res.error);
+    else showToast("Настройки сохранены");
+    await refreshState();
+  };
+
+  window.pickLogDir = async () => {
+    if (!api()) return;
+    const res = await api().pick_log_dir();
+    if (res && res.path) {
+      document.getElementById("logDirInput").value = res.path;
+      await saveSettings();
+    }
+  };
+
+  window.openLogDir = async () => {
+    if (api()) await api().open_log_dir(document.getElementById("logDirInput").value.trim());
+  };
+
+  window.clearLog = async () => {
+    if (api()) await api().clear_logs();
+    await refreshState();
+  };
+
+  window.checkUpdates = async () => {
+    if (!api()) return;
+    const btn = document.getElementById("btnCheckUpdate");
+    const st = document.getElementById("updateStatus");
+    btn.disabled = true;
+    btn.textContent = "Проверка…";
+    st.textContent = "Запрос GitHub Releases…";
+    const res = await api().check_updates();
+    btn.disabled = false;
+    if (res.error) {
+      st.textContent = res.error;
+      btn.textContent = "Проверить обновления";
+    } else if (res.available) {
+      st.textContent = `Доступна v${res.latest}`;
+      btn.textContent = `Скачать v${res.latest}`;
+      btn.className = "o-btn-inv o-btn-sm";
+      btn.onclick = () => api().open_url(res.url);
+    } else {
+      st.textContent = "Установлена последняя версия";
+      btn.textContent = "Проверить обновления";
+    }
+  };
+
+  document.getElementById("btnPingAll").addEventListener("click", async () => {
+    if (!api()) return;
+    const btn = document.getElementById("btnPingAll");
+    btn.disabled = true;
+    btn.textContent = "Пинг…";
+    await api().ping_all();
+    btn.disabled = false;
+    btn.textContent = "Пинг всех";
+    await refreshState();
+  });
+
+  // ── Editor Modal ────────────────────────────────────────────
+  function renderEditorApps() {
+    const box = document.getElementById("edAppsList");
+    document.getElementById("edAppsCount").textContent = `${editorApps.length} выбрано`;
+    if (!editorApps.length) {
+      box.innerHTML = `<span class="o-muted" style="font-size: 11px;">Приложения не выбраны — нажми «Выбрать приложение» ниже</span>`;
+      return;
+    }
+    box.innerHTML = "";
+    editorApps.forEach(app => {
+      const chip = document.createElement("span");
+      chip.className = "app-chip";
+      chip.innerHTML = `<span>${escapeHtml(app)}</span><button type="button">✕</button>`;
+      chip.querySelector("button").addEventListener("click", () => {
+        editorApps = editorApps.filter(a => a !== app);
+        renderEditorApps();
+      });
+      box.appendChild(chip);
+    });
+  }
+
+  function syncEditorModes() {
+    document.querySelectorAll(".ed-mode-btn").forEach(b => {
+      b.className = "ed-mode-btn " + (b.dataset.mode === editorMode ? "o-btn-inv" : "o-btn");
+    });
+    const isAll = editorMode === "all";
+    document.getElementById("edRulesWrap").classList.toggle("hidden", isAll);
+    document.getElementById("btnPickApp").classList.toggle("hidden", isAll);
+    if (!isAll) {
+      document.getElementById("edRulesLabel").textContent = editorMode === "except"
+        ? "Исключения — домены и IP/CIDR (по одному в строке):"
+        : "Только указанные домены и IP/CIDR (по одному в строке):";
+    }
+  }
+
+  document.querySelectorAll(".ed-mode-btn").forEach(b => {
+    b.addEventListener("click", () => { editorMode = b.dataset.mode; syncEditorModes(); });
+  });
+
+  function syncProtoFields() {
+    const isVps = document.getElementById("edProto").value === "VPS" && !editingId;
+    document.getElementById("edConfigWrap").classList.toggle("hidden", isVps);
+    document.getElementById("edVpsWrap").classList.toggle("hidden", !isVps);
+    document.getElementById("btnSaveEditor").textContent = isVps ? "Развернуть VPS" : "Сохранить";
+  }
+
+  document.getElementById("edProto").addEventListener("change", syncProtoFields);
+
+  function _looksLikeApp(item) {
+    const s = String(item || "").trim();
+    return s.toLowerCase().endsWith(".exe") || s.toLowerCase().endsWith(".app") || s.toLowerCase().endsWith(".bin") || (!s.includes(".") && !s.includes("/") && !s.includes(":"));
+  }
+
+  window.openEditor = id => {
+    editingId = id;
+    const v = id ? state.vpns.find(x => x.id === id) : null;
+    document.getElementById("editorTitle").textContent = v ? `Редактировать · ${v.name}` : "Добавить VPN";
+    document.getElementById("edName").value = v ? v.name : "";
+    document.getElementById("edProto").value = v ? (v.proto === "OBHOD VPS" ? "VPS" : (v.proto || "auto")) : "auto";
+    document.getElementById("edConfig").value = v ? (v.raw_config || "") : "";
+    document.getElementById("edVpsHost").value = "";
+    document.getElementById("edVpsPort").value = "22";
+    document.getElementById("edVpsUser").value = "root";
+    document.getElementById("edVpsPass").value = "";
+    editorMode = v ? (v.mode || "all") : "all";
+    const allRules = v ? (v.rules || []) : [];
+    const domCidrs = allRules.filter(r => !_looksLikeApp(r));
+    editorApps = allRules.filter(r => _looksLikeApp(r));
+    document.getElementById("edRules").value = domCidrs.join("\n");
+    renderEditorApps();
+    syncEditorModes();
+    syncProtoFields();
+    document.getElementById("editorModal").classList.remove("hidden");
+  };
+
+  window.closeEditor = () => document.getElementById("editorModal").classList.add("hidden");
+
+  window.pickApp = async () => {
+    if (!api()) return;
+    const res = await api().pick_app_file();
+    if (res && res.app && !editorApps.includes(res.app)) {
+      editorApps.push(res.app);
+      renderEditorApps();
+    }
+  };
+
+  window.importFromFile = async () => {
+    if (!api()) return;
+    const res = await api().pick_vpn_file();
+    if (res && res.error) { showToast(res.error); return; }
+    if (res && res.content) {
+      document.getElementById("edConfig").value = res.content;
+      if (!document.getElementById("edName").value.trim() && res.name) {
+        document.getElementById("edName").value = res.name;
+      }
+    }
+  };
+
+  window.saveEditor = async () => {
+    if (!api()) return;
+    const btn = document.getElementById("btnSaveEditor");
+    const isVps = document.getElementById("edProto").value === "VPS" && !editingId;
+    btn.disabled = true;
+    if (isVps) btn.textContent = "Развёртывание…";
+    const textRules = document.getElementById("edRules").value.split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
+    const mergedRules = editorMode === "all" ? [] : [...textRules, ...editorApps];
+    const payload = {
+      id: editingId,
+      name: document.getElementById("edName").value.trim(),
+      proto: document.getElementById("edProto").value,
+      config: document.getElementById("edConfig").value.trim(),
+      vps_host: document.getElementById("edVpsHost").value.trim(),
+      vps_port: document.getElementById("edVpsPort").value.trim(),
+      vps_user: document.getElementById("edVpsUser").value.trim(),
+      vps_pass: document.getElementById("edVpsPass").value,
+      mode: editorMode,
+      rules: mergedRules.join("\n"),
+    };
+    const res = await api().save_vpn(payload);
+    btn.disabled = false;
+    btn.textContent = isVps ? "Развернуть VPS" : "Сохранить";
+    if (res && res.error) { showToast(res.error); return; }
+    closeEditor();
+    showToast(isVps ? "VPS развёрнут и добавлен" : (editingId ? "VPN обновлён" : "VPN добавлен"));
+    await refreshState();
+  };
+
+  // Boot & periodic telemetry poll
+  window.addEventListener("pywebviewready", async () => {
+    await refreshState();
+    setInterval(async () => {
+      if (!api()) return;
+      const tick = await api().get_live_tick();
+      state.telemetry = tick.telemetry;
+      state.logs = tick.logs;
+      state.overrides = tick.overrides;
+      renderTelemetry();
+      if (currentPage === "settings") renderLogs();
+    }, 2500);
+  });
+  window.addEventListener("resize", drawGraph);
+</script>
+</body>
+</html>

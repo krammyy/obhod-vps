@@ -37,6 +37,14 @@ def main() -> None:
     if not platform_layer.acquire_single_instance():
         platform_layer.fatal_box("Приложение уже запущено.")
         return
+    if "--classic" not in sys.argv:
+        try:
+            import webview  # noqa: F401
+            import obhod_webview
+            obhod_webview.run_webview()
+            return
+        except ImportError:
+            pass
     import obhod_gui
 
     obhod_gui.run_gui()

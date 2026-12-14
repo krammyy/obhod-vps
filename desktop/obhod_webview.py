@@ -1,0 +1,679 @@
+# -*- coding: utf-8 -*-
+"""OBHOD v3.0 Desktop UI powered by pywebview."""
+from __future__ import annotations
+
+from collections import deque
+from pathlib import Path
+import shutil
+import sys
+import threading
+import time
+import webbrowser
+
+import obhod_core as core
+import obhod_failover as failover
+import obhod_log
+import obhod_net as net
+import obhod_profiles as profiles
+import obhod_updater as updater
+
+
+def _ui_dir() -> Path:
+    base = core.resource_dir() / "ui"
+    if (base / "index.html").is_file():
+        return base
+    return Path(__file__).resolve().parent / "ui"
+
+
+class ObhodBridge:
+    """JS <-> Python API exposed via window.pywebview.api."""
+
+    def __init__(self) -> None:
+        self._window = None
+        self._logs: deque[dict] = deque(maxlen=400)
+        self._history: deque[int | None] = deque(maxlen=28)
+        self._latencies: dict[str, int | None] = {}
+        self._failover = failover.PerVpnFailoverManager()
+        self._stop_evt = threading.Event()
+        self._lock = threading.Lock()
+        self._fullscreen = False
+        core.set_log_sink(self._on_log)
+        core.emit_log(f"OBHOD v{core.APP_VERSION} запущен", "INFO")
+
+    def attach(self, window) -> None:
+        self._window = window
+        threading.Thread(target=self._telemetry_loop, daemon=True).start()
+
+    def shutdown(self) -> None:
+        self._stop_evt.set()
+
+    def _on_log(self, level: str, message: str) -> None:
+        with self._lock:
+            self._logs.append({
+                "time": time.strftime("%H:%M:%S"),
+                "level": level,
+                "msg": message,
+            })
+
+    def _telemetry_loop(self) -> None:
+        while not self._stop_evt.is_set():
+            try:
+                rtt, host = net.probe_tcp(timeout_ms=2000)
+            except Exception:
+                rtt, host = None, "1.1.1.1"
+            with self._lock:
+                self._history.append(rtt)
+            opts = core.get_options()
+            if opts.get("log_level") == "diagnostic":
+                core.emit_log(f"TCP {host}:443 RTT={'—' if rtt is None else str(rtt) + ' мс'}", "NET")
+
+            # Per-VPN failover checks when enabled VPNs have backups
+            self._failover.threshold = int(opts.get("failover_threshold", 3))
+            self._failover.auto_return = bool(opts.get("auto_return", True))
+            enabled_with_bak = [
+                s for s in core.list_servers()
+                if s.get("enabled") and s.get("backup_id") and not core.native_protocol(s)
+            ]
+            changed_any = False
+            for srv in enabled_with_bak:
+                srtt = failover.measure_server_latency(srv, timeout=1.5)
+                self._latencies[srv["id"]] = srtt
+                changed, active_bak = self._failover.record(
+                    srv["id"], srtt, backup_id=str(srv.get("backup_id") or "")
+                )
+                if changed:
+                    changed_any = True
+                    if active_bak:
+                        core.emit_log(f"Failover «{srv['name']}»: переключение на резерв", "WARN")
+                    else:
+                        core.emit_log(f"Failover «{srv['name']}»: основной VPN восстановлен", "OK")
+            if changed_any:
+                try:
+                    core.start_multi_obhod(active_overrides=self._failover.overrides())
+                except Exception as exc:
+                    core.emit_log(f"Ошибка переключения маршрута: {exc}", "ERROR")
+
+            self._stop_evt.wait(2.5)
+
+    def _telemetry_snapshot(self) -> dict:
+        with self._lock:
+            hist = list(self._history)
+        st = net.analyze(hist)
+        return {
+            "history": hist,
+            "current": st.current,
+            "avg": st.avg,
+            "jitter": st.jitter,
+            "loss": st.loss,
+            "status": st.status,
+        }
+
+    def get_live_tick(self) -> dict:
+        with self._lock:
+            logs = list(self._logs)
+        return {
+            "telemetry": self._telemetry_snapshot(),
+            "logs": logs,
+            "overrides": self._failover.overrides(),
+        }
+
+    def get_state(self) -> dict:
+        opts = core.get_options()
+        P = core.plat
+        log_dir = str(obhod_log.resolve_log_dir(opts.get("log_dir", ""), P.app_dir())) if P else ""
+        vpns = []
+        for s in core.list_servers():
+            raw_cfg = s.get("raw_config") or ""
+            if not raw_cfg and core.native_protocol(s):
+                try:
+                    raw_cfg = core.native_path(s).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    raw_cfg = ""
+            vpns.append({
+                "id": s.get("id", ""),
+                "name": s.get("name", ""),
+                "proto": core.vpn_protocol_label(s),
+                "host": s.get("host", ""),
+                "enabled": bool(s.get("enabled", False)),
+                "backup_id": str(s.get("backup_id") or ""),
+                "mode": s.get("vpn_mode") or "all",
+                "rules": list(s.get("vpn_rules") or []),
+                "raw_config": raw_cfg,
+                "rtt": self._latencies.get(s.get("id", "")),
+            })
+        with self._lock:
+            logs = list(self._logs)
+        return {
+            "version": core.APP_VERSION,
+            "frameless": False,
+            "vpns": vpns,
+            "options": opts,
+            "log_dir": log_dir,
+            "telemetry": self._telemetry_snapshot(),
+            "logs": logs,
+            "overrides": self._failover.overrides(),
+        }
+
+    def set_theme(self, theme: str) -> dict:
+        opts = core.get_options()
+        chosen = theme if theme in ("dark", "light", "graphite") else "dark"
+        opts["theme"] = chosen
+        core.save_lists_and_options(core.get_lists(), opts)
+        _apply_win_caption_theme(self._window, chosen)
+        return {"ok": True}
+
+    def toggle_fullscreen(self) -> dict:
+        if self._window is not None:
+            self._window.toggle_fullscreen()
+            self._fullscreen = not self._fullscreen
+        return {"fullscreen": self._fullscreen}
+
+    def window_minimize(self) -> dict:
+        if self._window is not None:
+            self._window.minimize()
+        return {"ok": True}
+
+    def window_maximize(self) -> dict:
+        if self._window is not None:
+            if self._fullscreen:
+                self._window.restore()
+                self._fullscreen = False
+            else:
+                self._window.maximize()
+                self._fullscreen = True
+        return {"ok": True}
+
+    def window_close(self) -> dict:
+        if self._window is not None:
+            if getattr(self, "_on_close_btn", None):
+                self._on_close_btn()
+            else:
+                self._window.destroy()
+        return {"ok": True}
+
+    def toggle_vpn(self, vpn_id: str, enabled: bool) -> dict:
+        try:
+            core.update_vpn(vpn_id, enabled=bool(enabled))
+            ok, msg = core.start_multi_obhod(active_overrides=self._failover.overrides())
+            if not ok:
+                core.update_vpn(vpn_id, enabled=not bool(enabled))
+                return {"ok": False, "error": msg}
+            return {"ok": True, "message": msg}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def set_backup(self, vpn_id: str, backup_id: str) -> dict:
+        try:
+            core.update_vpn(vpn_id, backup_id=backup_id or "")
+            return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def toggle_failover_test(self, vpn_id: str) -> dict:
+        srv = next((s for s in core.list_servers() if s.get("id") == vpn_id), None)
+        if not srv or not srv.get("backup_id"):
+            return {"ok": False, "message": "Сначала выбери резервный VPN"}
+        now_bak = self._failover.force_toggle(vpn_id, str(srv["backup_id"]))
+        if srv.get("enabled"):
+            core.start_multi_obhod(active_overrides=self._failover.overrides())
+        msg = f"«{srv['name']}» переключён на резерв" if now_bak else f"«{srv['name']}» возвращён на основной"
+        core.emit_log(msg, "WARN" if now_bak else "OK")
+        return {"ok": True, "message": msg}
+
+    def delete_vpn(self, vpn_id: str) -> dict:
+        try:
+            srv = next((s for s in core.list_servers() if s.get("id") == vpn_id), None)
+            was_on = bool(srv and srv.get("enabled"))
+            core.remove_server(vpn_id)
+            for other in core.list_servers():
+                if other.get("backup_id") == vpn_id:
+                    core.update_vpn(other["id"], backup_id="")
+            if was_on:
+                core.start_multi_obhod(active_overrides=self._failover.overrides())
+            return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def save_vpn(self, payload: dict) -> dict:
+        try:
+            vpn_id = payload.get("id")
+            name = str(payload.get("name") or "").strip()
+            raw_cfg = str(payload.get("config") or "").strip()
+            mode = str(payload.get("mode") or "all")
+            rules_raw = str(payload.get("rules") or "")
+            rules_list = [r.strip() for r in rules_raw.splitlines() if r.strip()] if mode != "all" else []
+            if rules_list:
+                core.parse_vpn_rules(rules_list)
+
+            if vpn_id:
+                srv = next((s for s in core.list_servers() if s.get("id") == vpn_id), None)
+                if srv is None:
+                    return {"ok": False, "error": "VPN не найден"}
+                if raw_cfg and core.native_protocol(srv):
+                    core.save_native_config(srv, raw_cfg)
+                core.update_vpn(vpn_id, name=name or srv["name"], vpn_mode=mode, vpn_rules=rules_list, raw_config=raw_cfg)
+                if srv.get("enabled"):
+                    ok, msg = core.start_multi_obhod(active_overrides=self._failover.overrides())
+                    if not ok:
+                        return {"ok": False, "error": msg}
+                return {"ok": True}
+
+            if payload.get("proto") == "VPS":
+                vps_host = str(payload.get("vps_host") or "").strip()
+                vps_port = int(payload.get("vps_port") or 22)
+                vps_user = str(payload.get("vps_user") or "root").strip() or "root"
+                vps_pass = str(payload.get("vps_pass") or "")
+                if not vps_host:
+                    return {"ok": False, "error": "Укажи IP или домен VPS-сервера"}
+                if not vps_pass:
+                    return {"ok": False, "error": "Укажи пароль SSH для подключения к VPS"}
+                import obhod_provision as prov
+                server_rec = prov.Provisioner(
+                    vps_host, port=vps_port, user=vps_user, password=vps_pass, log=core.emit_log
+                ).provision(name or vps_host)
+                added = [core.add_server(server_rec)]
+            else:
+                if not raw_cfg:
+                    return {"ok": False, "error": "Вставь ссылку, подписку или конфиг VPN"}
+
+                added = []
+                low = raw_cfg.lower()
+                if low.startswith("obhod://"):
+                    rec = core.import_link(raw_cfg)
+                    rec["raw_config"] = raw_cfg
+                    added = [core.add_server(rec)]
+                elif "[interface]" in low and "[peer]" in low:
+                    import tempfile
+                    with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False, encoding="utf-8") as tmp:
+                        tmp.write(raw_cfg)
+                        tmp_path = Path(tmp.name)
+                    try:
+                        added = [core.import_awg(tmp_path)]
+                    finally:
+                        tmp_path.unlink(missing_ok=True)
+                elif "remote " in low and ("<ca>" in low or "dev tun" in low or "dev tap" in low):
+                    import tempfile
+                    with tempfile.NamedTemporaryFile("w", suffix=".ovpn", delete=False, encoding="utf-8") as tmp:
+                        tmp.write(raw_cfg)
+                        tmp_path = Path(tmp.name)
+                    try:
+                        added = [core.import_ovpn(tmp_path)]
+                    finally:
+                        tmp_path.unlink(missing_ok=True)
+                else:
+                    resolved = profiles.unwrap_profile_link(raw_cfg)
+                    if resolved.lower().startswith("https://"):
+                        fetched, meta = profiles.fetch_subscription(resolved)
+                        core.save_subscription(resolved, meta=meta)
+                        for p in fetched:
+                            added.append(core.add_server(p))
+                    else:
+                        for p in profiles.parse_profiles(resolved):
+                            p["raw_config"] = raw_cfg
+                            added.append(core.add_server(p))
+
+            for idx, rec in enumerate(added):
+                core.update_vpn(
+                    rec["id"],
+                    name=(name if name and len(added) == 1 else rec["name"]),
+                    vpn_mode=mode,
+                    vpn_rules=rules_list,
+                    enabled=(idx == 0 and not any(s.get("enabled") for s in core.list_servers())),
+                )
+            return {"ok": True, "count": len(added)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def pick_vpn_file(self) -> dict:
+        if self._window is None:
+            return {"error": "Окно не готово"}
+        import webview
+        files = self._window.create_file_dialog(
+            webview.OPEN_DIALOG,
+            file_types=("VPN конфиги (*.conf;*.ovpn;*.txt;*.json)", "Все файлы (*.*)"),
+        )
+        if not files:
+            return {}
+        p = Path(files[0])
+        return {"name": p.stem, "content": p.read_text(encoding="utf-8-sig", errors="replace")}
+
+    def pick_app_file(self) -> dict:
+        if self._window is None:
+            return {}
+        import webview
+        ftypes = ("Приложения (*.exe)", "Все файлы (*.*)") if sys.platform == "win32" else ("Все файлы (*.*)",)
+        files = self._window.create_file_dialog(webview.OPEN_DIALOG, file_types=ftypes)
+        if not files:
+            return {}
+        return {"app": core.normalize_process(str(files[0]))}
+
+    def pick_log_dir(self) -> dict:
+        if self._window is None:
+            return {}
+        import webview
+        dirs = self._window.create_file_dialog(webview.FOLDER_DIALOG)
+        return {"path": str(dirs[0])} if dirs else {}
+
+    def open_log_dir(self, raw_dir: str = "") -> dict:
+        P = core.plat
+        if P and hasattr(P, "open_folder"):
+            P.open_folder(obhod_log.resolve_log_dir(raw_dir, P.app_dir()))
+        return {"ok": True}
+
+    def clear_logs(self) -> dict:
+        with self._lock:
+            self._logs.clear()
+        return {"ok": True}
+
+    def save_settings(self, payload: dict) -> dict:
+        try:
+            opts = core.get_options()
+            lvl = "diagnostic" if payload.get("diagnostic") else "standard"
+            validated = core.validate_options(
+                opts.get("transport", "auto"),
+                str(payload.get("doh_server") or "1.1.1.1"),
+                str(payload.get("mtu") or "1400"),
+                kill_switch=bool(payload.get("kill_switch")),
+                autostart=bool(payload.get("autostart")),
+                log_enabled=True,
+                log_level=lvl,
+                log_dir=str(payload.get("log_dir") or "").strip(),
+            )
+            validated["auto_return"] = bool(payload.get("auto_return", True))
+            validated["auto_update"] = bool(payload.get("auto_update", True))
+            validated["theme"] = opts.get("theme", "dark")
+            try:
+                validated["failover_threshold"] = max(1, min(10, int(payload.get("failover_threshold") or 3)))
+            except (TypeError, ValueError):
+                validated["failover_threshold"] = 3
+            core.save_lists_and_options(core.get_lists(), validated)
+            if core.plat and hasattr(core.plat, "set_autostart"):
+                try:
+                    core.plat.set_autostart(validated["autostart"])
+                except Exception as exc:
+                    core.emit_log(f"Ошибка автозапуска: {exc}", "WARN")
+            core.emit_log("Настройки сохранены", "OK")
+            return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def ping_all(self) -> dict:
+        res = failover.measure_all_servers(core.list_servers())
+        self._latencies.update(res)
+        core.emit_log(f"Пинг обновлён для {len(res)} профилей", "INFO")
+        return {"ok": True}
+
+    def check_updates(self) -> dict:
+        return updater.check_for_update()
+
+    def open_url(self, url: str) -> dict:
+        if str(url).startswith("https://"):
+            webbrowser.open(url)
+        return {"ok": True}
+
+
+_THEME_BG = {
+    "dark": "#000000",
+    "light": "#f5f5f3",
+    "graphite": "#1a1a1c",
+}
+_TRANSPARENT_ICON_HANDLE = None
+
+
+def _find_our_hwnd(window) -> int:
+    """Locate the native Win32 HWND for our pywebview window (works even when title == '')."""
+    if sys.platform != "win32":
+        return 0
+    try:
+        native = getattr(window, "native", None)
+        if native is not None and hasattr(native, "Handle"):
+            handle = int(native.Handle.ToInt64())
+            if handle:
+                return handle
+    except Exception:
+        pass
+    try:
+        import ctypes
+        import os
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        my_pid = os.getpid()
+        found = [0]
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _enum_cb(hwnd, _lp):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value == my_pid and not user32.GetWindow(hwnd, 4):  # GW_OWNER == 4
+                found[0] = int(hwnd)
+                return False
+            return True
+
+        user32.EnumWindows(_enum_cb, 0)
+        return found[0]
+    except Exception:
+        return 0
+
+
+def _apply_win_caption_theme(window, theme: str, *, hide_icon: bool = False) -> None:
+    """Keep native Windows frame (resize/snap/maximize) and apply seamless titlebar."""
+    if sys.platform != "win32":
+        return
+    global _TRANSPARENT_ICON_HANDLE
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        hwnd = _find_our_hwnd(window)
+        if not hwnd:
+            return
+        user32 = ctypes.windll.user32
+        dwmapi = ctypes.windll.dwmapi
+
+        # Hide titlebar icon cleanly using a transparent 16x16 Win32 icon
+        if hide_icon:
+            if not _TRANSPARENT_ICON_HANDLE:
+                and_mask = (ctypes.c_ubyte * (16 * 16 // 8))(*([0xFF] * 32))
+                xor_mask = (ctypes.c_ubyte * (16 * 16 * 4))()
+                user32.CreateIcon.restype = wintypes.HANDLE
+                _TRANSPARENT_ICON_HANDLE = user32.CreateIcon(None, 16, 16, 1, 32, and_mask, xor_mask)
+            if _TRANSPARENT_ICON_HANDLE:
+                WM_SETICON = 0x0080
+                GCLP_HICONSM = -34
+                GWL_EXSTYLE = -20
+                WS_EX_DLGMODALFRAME = 0x00000001
+                SWP_FLAGS = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020
+                user32.SendMessageW(hwnd, WM_SETICON, 0, _TRANSPARENT_ICON_HANDLE)
+                user32.SendMessageW(hwnd, WM_SETICON, 2, _TRANSPARENT_ICON_HANDLE)
+                try:
+                    user32.SetClassLongPtrW(hwnd, GCLP_HICONSM, _TRANSPARENT_ICON_HANDLE)
+                    ex = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+                    user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_DLGMODALFRAME)
+                except Exception:
+                    pass
+                user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FLAGS)
+
+        # Match caption & text color to active theme (COLORREF = 0x00BBGGRR)
+        is_light = theme == "light"
+        dark_val = ctypes.c_int(0 if is_light else 1)
+        if dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark_val), ctypes.sizeof(dark_val)) != 0:
+            dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(dark_val), ctypes.sizeof(dark_val))
+        bg_hex = _THEME_BG.get(theme, "#000000").lstrip("#")
+        r, g, b = int(bg_hex[0:2], 16), int(bg_hex[2:4], 16), int(bg_hex[4:6], 16)
+        colorref = ctypes.c_int(r | (g << 8) | (b << 16))
+        dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(colorref), ctypes.sizeof(colorref))
+        txt = ctypes.c_int(0x00101215 if is_light else 0x00FFFFFF)
+        dwmapi.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(txt), ctypes.sizeof(txt))
+    except Exception:
+        pass
+
+
+def _start_pystray(window, icon_path: Path, on_quit):
+    try:
+        import pystray
+        from PIL import Image
+    except ImportError:
+        return None
+    if not icon_path.is_file():
+        return None
+    img = Image.open(icon_path)
+
+    def _show(_icon=None, _item=None):
+        try:
+            window.show()
+            window.restore()
+        except Exception:
+            pass
+
+    def _exit(icon, _item=None):
+        icon.stop()
+        on_quit()
+
+    menu = pystray.Menu(
+        pystray.MenuItem("Открыть OBHOD", _show, default=True),
+        pystray.MenuItem("Выйти", _exit),
+    )
+    tray = pystray.Icon("OBHOD", img, "OBHOD", menu)
+    tray.run_detached()
+    return tray
+
+
+def _attach_qt_tray(window, icon_path: Path, on_quit):
+    """Create a native Qt6 system tray icon when pywebview runs on Qt/Linux."""
+    try:
+        from PySide6.QtGui import QAction, QIcon
+        from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+    except ImportError:
+        return None
+    app = QApplication.instance()
+    if app is None or not QSystemTrayIcon.isSystemTrayAvailable():
+        return None
+    app.setQuitOnLastWindowClosed(False)
+    tray = QSystemTrayIcon(QIcon(str(icon_path)), app)
+    tray.setToolTip("OBHOD")
+    menu = QMenu()
+    act_open = QAction("Открыть OBHOD", menu)
+    act_open.triggered.connect(lambda: (window.show(), window.restore()))
+    act_quit = QAction("Выйти", menu)
+    act_quit.triggered.connect(lambda: (tray.hide(), on_quit()))
+    menu.addAction(act_open)
+    menu.addSeparator()
+    menu.addAction(act_quit)
+    tray.setContextMenu(menu)
+    tray.activated.connect(
+        lambda reason: (window.show(), window.restore())
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick)
+        else None
+    )
+    tray.show()
+    # Keep references alive on app
+    app._obhod_tray = tray
+    app._obhod_tray_menu = menu
+    return tray
+
+
+def _centered_geometry(default_w: int = 640, default_h: int = 820) -> tuple[int, int, int | None, int | None]:
+    """Return (width, height, x, y) centered in the primary monitor work area."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            rect = wintypes.RECT()
+            # SPI_GETWORKAREA = 0x0030 (excludes taskbar)
+            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+                work_w = max(640, rect.right - rect.left)
+                work_h = max(620, rect.bottom - rect.top)
+                w = min(default_w, work_w - 40)
+                h = min(default_h, work_h - 48)
+                x = rect.left + (work_w - w) // 2
+                y = rect.top + (work_h - h) // 2
+                return int(w), int(h), int(x), int(y)
+        except Exception:
+            pass
+    return default_w, default_h, None, None
+
+
+def run_webview() -> None:
+    import webview
+
+    ui_dir = _ui_dir()
+    logo_dst = ui_dir / "obhod-icon.png"
+    logo_src = core.resource_dir() / "obhod-icon.png"
+    if not logo_dst.is_file() and logo_src.is_file():
+        try:
+            shutil.copy2(logo_src, logo_dst)
+        except OSError:
+            pass
+    icon_for_tray = core.resource_dir() / ("obhod.ico" if sys.platform == "win32" else "obhod-icon.png")
+    if not icon_for_tray.is_file():
+        icon_for_tray = logo_dst
+
+    bridge = ObhodBridge()
+    quitting = {"v": False}
+    tray_holder: dict[str, object] = {"tray": None}
+
+    init_theme = core.get_options().get("theme", "dark")
+    # Keep native Windows frame (full resize/Aero Snap/maximize),
+    # pass empty title on Windows and install a transparent caption icon + matching DWM color.
+    win_title = "" if sys.platform == "win32" else core.APP_NAME
+    win_w, win_h, win_x, win_y = _centered_geometry(640, 820)
+    window = webview.create_window(
+        win_title,
+        url=str((ui_dir / "index.html").resolve()),
+        js_api=bridge,
+        width=win_w,
+        height=win_h,
+        x=win_x,
+        y=win_y,
+        min_size=(580, 620),
+        resizable=True,
+        background_color=_THEME_BG.get(init_theme, "#000000"),
+    )
+
+    def do_quit() -> None:
+        quitting["v"] = True
+        try:
+            window.destroy()
+        except Exception:
+            pass
+
+    def on_closing():
+        if quitting["v"] or tray_holder["tray"] is None:
+            return True
+        try:
+            window.hide()
+        except Exception:
+            return True
+        return False
+
+    def on_started() -> None:
+        if sys.platform == "win32":
+            _apply_win_caption_theme(window, init_theme, hide_icon=True)
+            threading.Timer(0.35, _apply_win_caption_theme, args=(window, init_theme), kwargs={"hide_icon": True}).start()
+            tray_holder["tray"] = _start_pystray(window, icon_for_tray, do_quit)
+        else:
+            # Qt6 tray must be created on the Qt GUI thread if available
+            try:
+                from PySide6.QtCore import QTimer
+                QTimer.singleShot(150, lambda: tray_holder.__setitem__(
+                    "tray", _attach_qt_tray(window, icon_for_tray, do_quit)
+                ))
+            except ImportError:
+                tray_holder["tray"] = _start_pystray(window, icon_for_tray, do_quit)
+
+    window.events.closing += on_closing
+    bridge.attach(window)
+    try:
+        webview.start(on_started, debug=False)
+    finally:
+        bridge.shutdown()
+        t = tray_holder.get("tray")
+        if t is not None and hasattr(t, "stop"):
+            try:
+                t.stop()
+            except Exception:
+                pass
