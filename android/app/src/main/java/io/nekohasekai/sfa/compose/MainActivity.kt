@@ -1,6 +1,10 @@
 package io.nekohasekai.sfa.compose
 
 import io.nekohasekai.sfa.obhod.ObhodImport
+import io.nekohasekai.sfa.obhod.ObhodProtocolParser
+import io.nekohasekai.sfa.obhod.ObhodStore
+import io.nekohasekai.sfa.bg.BoxService
+import io.nekohasekai.sfa.compose.obhod.ObhodRootApp
 import android.widget.Toast
 import android.Manifest
 import android.annotation.SuppressLint
@@ -216,9 +220,29 @@ class MainActivity :
         handleIntent(intent)
 
         setContent {
-            SFATheme {
-                SFAApp()
+            val obhodLogVm: LogViewModel = viewModel()
+            LaunchedEffect(currentServiceStatus) {
+                obhodLogVm.updateServiceStatus(currentServiceStatus)
             }
+            ObhodRootApp(
+                serviceStatus = currentServiceStatus,
+                logViewModel = obhodLogVm,
+                onStartOrReloadVpn = {
+                    if (currentServiceStatus == Status.Started) {
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            runCatching { Libbox.newStandaloneCommandClient().serviceReload() }
+                                .onFailure { withContext(Dispatchers.Main) { startService() } }
+                        }
+                    } else {
+                        startService()
+                    }
+                },
+                onStopVpn = {
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        runCatching { BoxService.stop() }
+                    }
+                },
+            )
         }
     }
 
@@ -242,9 +266,11 @@ class MainActivity :
         if (uri.scheme == "obhod") {
             lifecycleScope.launch(Dispatchers.IO) {
                 try {
-                    val profile = ObhodImport.import(this@MainActivity, uri.toString())
+                    val parsed = ObhodProtocolParser.parseInput(uri.toString())
+                    ObhodStore.addVpns(this@MainActivity, parsed)
+                    val title = parsed.firstOrNull()?.name ?: "OBHOD"
                     withContext(Dispatchers.Main) {
-                        Toast.makeText(this@MainActivity, "Сервер «${profile.name}» добавлен и выбран", Toast.LENGTH_LONG).show()
+                        Toast.makeText(this@MainActivity, "Сервер «$title» добавлен", Toast.LENGTH_LONG).show()
                     }
                 } catch (e: Exception) {
                     withContext(Dispatchers.Main) {

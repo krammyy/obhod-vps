@@ -380,14 +380,29 @@ class QRScanViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun processQRCode(value: String): Boolean {
         try {
-            val uri = Uri.parse(value)
-            if (ObhodImport.isLink(value)) {
-                ObhodImport.parse(value)
+            val trimmed = value.trim()
+            val lower = trimmed.lowercase()
+            val isSupportedVpnLink =
+                ObhodImport.isLink(trimmed) ||
+                    lower.startsWith("vless://") ||
+                    lower.startsWith("trojan://") ||
+                    lower.startsWith("hy2://") ||
+                    lower.startsWith("hysteria2://") ||
+                    lower.startsWith("ss://") ||
+                    lower.startsWith("vmess://") ||
+                    lower.startsWith("tuic://") ||
+                    lower.startsWith("wg://") ||
+                    lower.startsWith("wireguard://") ||
+                    lower.startsWith("https://") ||
+                    lower.startsWith("http://") ||
+                    (trimmed.contains("[Interface]") && trimmed.contains("[Peer]"))
+            val uri = Uri.parse(trimmed)
+            if (isSupportedVpnLink) {
                 _uiState.update { it.copy(result = QRScanResult.RemoteProfile(uri)) }
                 return true
             }
             if (uri.scheme != "sing-box" || uri.host != "import-remote-profile") {
-                _uiState.update { it.copy(errorMessage = "Not a valid sing-box remote profile URI") }
+                _uiState.update { it.copy(errorMessage = "Неподдерживаемый QR-код") }
                 imageAnalysis?.setAnalyzer(analysisExecutor, imageAnalyzer!!)
                 return false
             }
