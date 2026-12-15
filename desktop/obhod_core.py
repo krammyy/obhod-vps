@@ -323,6 +323,178 @@ def normalize_process(raw: str) -> str:
     return value.strip()
 
 
+def _extract_exe_from_win_value(val: str) -> str:
+    """Extract foo.exe from DisplayIcon / UninstallString / App Paths value."""
+    s = (val or "").strip().strip('"').strip("'")
+    if not s:
+        return ""
+    m = re.search(r'([^\\/"\'<>|*?]+\.exe)', s, re.IGNORECASE)
+    if not m:
+        return ""
+    exe = m.group(1).strip()
+    low = exe.lower()
+    if low in {"msiexec.exe", "unins000.exe", "uninstall.exe", "uninst.exe", "setup.exe", "update.exe", "updater.exe"}:
+        return ""
+    return exe
+
+
+def list_system_apps() -> list[dict]:
+    """Return installed desktop apps and currently running processes for the app picker UI."""
+    found: dict[str, dict] = {}
+
+    def _add(proc: str, name: str = "", *, running: bool = False, kind: str = "app") -> None:
+        p = normalize_process(proc)
+        if not p or len(p) > 120:
+            return
+        key = p.lower()
+        existing = found.get(key)
+        clean_name = (name or "").strip()[:60]
+        if existing is None:
+            found[key] = {
+                "process": p,
+                "name": clean_name or p,
+                "running": running,
+                "kind": kind,
+            }
+        else:
+            if running:
+                existing["running"] = True
+            if kind == "app":
+                existing["kind"] = "app"
+            if clean_name and (existing["name"].lower() == key or existing["name"] == existing["process"]):
+                existing["name"] = clean_name
+
+    if sys.platform == "win32":
+        try:
+            import winreg
+            reg_paths = [
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+                (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+            ]
+            for root, sub in reg_paths:
+                try:
+                    with winreg.OpenKey(root, sub) as hkey:
+                        count = winreg.QueryInfoKey(hkey)[0]
+                        for i in range(count):
+                            try:
+                                sk_name = winreg.EnumKey(hkey, i)
+                                with winreg.OpenKey(hkey, sk_name) as sk:
+                                    try:
+                                        disp = str(winreg.QueryValueEx(sk, "DisplayName")[0]).strip()
+                                    except OSError:
+                                        continue
+                                    if not disp:
+                                        continue
+                                    exe = ""
+                                    for field in ("DisplayIcon", "InstallLocation"):
+                                        try:
+                                            raw_v = str(winreg.QueryValueEx(sk, field)[0]).strip()
+                                        except OSError:
+                                            continue
+                                        if field == "DisplayIcon":
+                                            exe = _extract_exe_from_win_value(raw_v)
+                                        elif not exe and raw_v and Path(raw_v).is_dir():
+                                            for cand in list(Path(raw_v).glob("*.exe"))[:8]:
+                                                exe = _extract_exe_from_win_value(cand.name)
+                                                if exe:
+                                                    break
+                                        if exe:
+                                            break
+                                    if exe:
+                                        _add(exe, disp, kind="app")
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+
+            # App Paths registry keys (chrome.exe, msedge.exe, telegram.exe, etc.)
+            for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                try:
+                    with winreg.OpenKey(root, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths") as ap:
+                        count = winreg.QueryInfoKey(ap)[0]
+                        for i in range(count):
+                            try:
+                                exe_name = winreg.EnumKey(ap, i)
+                                if exe_name.lower().endswith(".exe"):
+                                    _add(exe_name, Path(exe_name).stem, kind="app")
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+        except Exception:
+            pass
+
+        # Currently running Windows processes
+        try:
+            import csv
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            out = subprocess.check_output(
+                ["tasklist", "/FO", "CSV", "/NH"],
+                startupinfo=si,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                timeout=4,
+            ).decode("utf-8", errors="ignore")
+            for row in csv.reader(out.splitlines()):
+                if row and row[0].lower().endswith(".exe"):
+                    _add(row[0], Path(row[0]).stem, running=True, kind="process")
+        except Exception:
+            pass
+    else:
+        # Linux: installed .desktop entries
+        app_dirs = [
+            Path("/usr/share/applications"),
+            Path("/run/current-system/sw/share/applications"),
+            Path.home() / ".local/share/applications",
+        ]
+        for d in app_dirs:
+            if not d.is_dir():
+                continue
+            for f in d.glob("*.desktop"):
+                try:
+                    name = ""
+                    exe = ""
+                    hidden = False
+                    for line in f.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        if line.startswith("NoDisplay=true") or line.startswith("Hidden=true"):
+                            hidden = True
+                        elif line.startswith("Name=") and not name:
+                            name = line.split("=", 1)[1].strip()
+                        elif line.startswith("Exec=") and not exe:
+                            tokens = line.split("=", 1)[1].strip().split()
+                            for tok in tokens:
+                                if tok in ("env",) or "=" in tok or tok.startswith("%"):
+                                    continue
+                                tok_norm = normalize_process(tok)
+                                if tok_norm in ("sh", "bash", "python", "python3", "flatpak", "steam-run"):
+                                    continue
+                                exe = tok_norm
+                                break
+                    if not hidden and exe:
+                        _add(exe, name or exe, kind="app")
+                except OSError:
+                    continue
+
+        # Linux: running processes from /proc/*/comm
+        proc_root = Path("/proc")
+        if proc_root.is_dir():
+            for p in proc_root.iterdir():
+                if not p.name.isdigit():
+                    continue
+                try:
+                    comm = (p / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+                    if comm and not comm.startswith(("kworker", "kthread", "(", ".")):
+                        _add(comm, comm, running=True, kind="process")
+                except OSError:
+                    continue
+
+    return sorted(
+        found.values(),
+        key=lambda item: (not item["running"], item["kind"] != "app", item["name"].lower()),
+    )
+
+
 def parse_list(key: str, text: str) -> list[str]:
     """Parse a textbox (one item per line, # comments allowed); raises ValueError."""
     items: list[str] = []

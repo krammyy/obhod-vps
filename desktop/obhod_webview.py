@@ -347,6 +347,9 @@ class ObhodBridge:
             return {}
         return {"app": core.normalize_process(str(files[0]))}
 
+    def list_apps(self) -> list[dict]:
+        return core.list_system_apps()
+
     def pick_log_dir(self) -> dict:
         if self._window is None:
             return {}

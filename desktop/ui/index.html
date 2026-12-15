@@ -697,11 +697,43 @@
       </div>
 
       <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 10px; border-top: 1px solid var(--o-border);">
-        <button id="btnPickApp" type="button" class="o-btn" onclick="pickApp()">Выбрать приложение</button>
+        <button id="btnPickApp" type="button" class="o-btn" onclick="openAppPicker()">Выбрать приложения</button>
         <div style="display: flex; align-items: center; gap: 8px; margin-left: auto;">
           <button class="o-btn" onclick="closeEditor()">Отмена</button>
           <button id="btnSaveEditor" class="o-btn-inv" onclick="saveEditor()">Сохранить</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- App Picker Modal -->
+  <div id="appPickerModal" class="modal-backdrop hidden" style="z-index: 60;">
+    <div class="modal" style="max-width: 560px; max-height: 84vh; display: flex; flex-direction: column; gap: 12px;">
+      <div class="modal-head">
+        <strong style="font-size: 14px;">Выбрать приложения <span id="apSelCount" class="o-mono o-muted" style="font-size: 12px; font-weight: 400;">(0)</span></strong>
+        <button type="button" class="o-btn o-btn-sm" onclick="closeAppPicker()">✕</button>
+      </div>
+
+      <div style="display: flex; align-items: center; gap: 8px;">
+        <input id="apSearch" class="o-input" placeholder="Поиск по названию или .exe..." style="flex: 1; min-width: 0;" />
+        <div style="display: flex; align-items: center; gap: 4px; flex-shrink: 0;">
+          <button type="button" class="o-btn ap-tab" data-tab="apps" style="padding: 5px 10px; font-size: 11px;">Приложения</button>
+          <button type="button" class="o-btn ap-tab" data-tab="running" style="padding: 5px 10px; font-size: 11px;">Запущенные</button>
+          <button type="button" class="o-btn ap-tab" data-tab="all" style="padding: 5px 10px; font-size: 11px;">Все</button>
+        </div>
+      </div>
+
+      <div style="display: flex; align-items: center; gap: 8px;">
+        <input id="apCustomInput" class="o-input o-mono" placeholder="Вручную: процесс/служба (discord.exe)" style="flex: 1; min-width: 0; font-size: 12px;" />
+        <button type="button" class="o-btn" style="flex-shrink: 0;" onclick="addCustomProcess()">+ Добавить</button>
+        <button type="button" class="o-btn" style="flex-shrink: 0;" onclick="pickAppFromFile()">Из файла...</button>
+      </div>
+
+      <div id="apList" style="flex: 1; min-height: 240px; max-height: 46vh; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 4px;"></div>
+
+      <div style="display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 10px; border-top: 1px solid var(--o-border);">
+        <button type="button" class="o-btn" onclick="closeAppPicker()">Отмена</button>
+        <button type="button" class="o-btn-inv" onclick="confirmAppPicker()">Готово</button>
       </div>
     </div>
   </div>
@@ -1167,12 +1199,132 @@
 
   window.closeEditor = () => document.getElementById("editorModal").classList.add("hidden");
 
-  window.pickApp = async () => {
+  let apCatalog = [];
+  let apSelected = new Set();
+  let apTab = "apps";
+
+  function syncApTabs() {
+    document.querySelectorAll(".ap-tab").forEach(b => {
+      b.className = "ap-tab " + (b.dataset.tab === apTab ? "o-btn-inv" : "o-btn");
+      b.style.padding = "4px 9px";
+      b.style.fontSize = "11px";
+    });
+  }
+
+  function renderAppPicker() {
+    document.getElementById("apSelCount").textContent = `(${apSelected.size})`;
+    const q = (document.getElementById("apSearch").value || "").trim().toLowerCase();
+    const listEl = document.getElementById("apList");
+    listEl.innerHTML = "";
+
+    // Include any manually added/selected processes that might not be in catalog
+    const knownKeys = new Set(apCatalog.map(x => x.process.toLowerCase()));
+    const extras = [...apSelected]
+      .filter(p => !knownKeys.has(p.toLowerCase()))
+      .map(p => ({ process: p, name: p, running: false, kind: "app" }));
+    const merged = [...extras, ...apCatalog];
+
+    const filtered = merged.filter(item => {
+      const sel = apSelected.has(item.process);
+      const passTab =
+        sel ||
+        apTab === "all" ||
+        (apTab === "running" && item.running) ||
+        (apTab === "apps" && item.kind === "app");
+      const passQ =
+        !q ||
+        item.name.toLowerCase().includes(q) ||
+        item.process.toLowerCase().includes(q);
+      return passTab && passQ;
+    });
+
+    // Selected first
+    filtered.sort((a, b) => Number(apSelected.has(b.process)) - Number(apSelected.has(a.process)));
+
+    if (!filtered.length) {
+      listEl.innerHTML = `<div class="o-muted" style="text-align: center; padding: 28px 12px; font-size: 12px;">Ничего не найдено. Введи имя процесса вручную или выбери файл .exe.</div>`;
+      return;
+    }
+
+    filtered.slice(0, 250).forEach(item => {
+      const checked = apSelected.has(item.process);
+      const row = document.createElement("label");
+      row.style.cssText = `display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px; cursor: pointer; border: 1px solid ${checked ? "var(--o-fg)" : "var(--o-border)"}; background: ${checked ? "var(--o-surface-2)" : "var(--o-bg)"};`;
+      const runBadge = item.running ? `<span class="badge" style="font-size: 9px; padding: 1px 5px;">запущен</span>` : "";
+      const boxStyle = checked
+        ? "background: var(--o-fg); color: var(--o-bg); border-color: var(--o-fg);"
+        : "background: transparent; color: transparent; border-color: var(--o-border-strong, var(--o-border));";
+      row.innerHTML = `
+        <input type="checkbox" ${checked ? "checked" : ""} style="display: none;" />
+        <span style="width: 16px; height: 16px; border-radius: 4px; border: 1px solid; display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700; flex-shrink: 0; ${boxStyle}">✓</span>
+        <div style="min-width: 0; flex: 1;">
+          <div style="display: flex; align-items: center; gap: 6px;">
+            <span style="font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${escapeHtml(item.name)}</span>
+            ${runBadge}
+          </div>
+          <div class="o-mono o-muted" style="font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${escapeHtml(item.process)}</div>
+        </div>
+      `;
+      row.querySelector("input").addEventListener("change", e => {
+        if (e.target.checked) apSelected.add(item.process);
+        else apSelected.delete(item.process);
+        renderAppPicker();
+      });
+      listEl.appendChild(row);
+    });
+  }
+
+  document.querySelectorAll(".ap-tab").forEach(b => {
+    b.addEventListener("click", () => { apTab = b.dataset.tab; syncApTabs(); renderAppPicker(); });
+  });
+  document.getElementById("apSearch").addEventListener("input", renderAppPicker);
+  document.getElementById("apCustomInput").addEventListener("keydown", e => {
+    if (e.key === "Enter") { e.preventDefault(); addCustomProcess(); }
+  });
+
+  window.openAppPicker = async () => {
+    apSelected = new Set(editorApps);
+    apTab = "apps";
+    document.getElementById("apSearch").value = "";
+    document.getElementById("apCustomInput").value = "";
+    syncApTabs();
+    document.getElementById("apList").innerHTML = `<div class="o-muted" style="text-align: center; padding: 28px; font-size: 12px;">Сканирование приложений...</div>`;
+    document.getElementById("appPickerModal").classList.remove("hidden");
+    if (api() && api().list_apps) {
+      try {
+        apCatalog = await api().list_apps() || [];
+      } catch (e) {
+        apCatalog = [];
+      }
+    }
+    renderAppPicker();
+  };
+
+  window.closeAppPicker = () => document.getElementById("appPickerModal").classList.add("hidden");
+
+  window.confirmAppPicker = () => {
+    editorApps = [...apSelected];
+    renderEditorApps();
+    closeAppPicker();
+  };
+
+  window.addCustomProcess = () => {
+    const inp = document.getElementById("apCustomInput");
+    const raw = (inp.value || "").trim().replace(/^["']|["']$/g, "");
+    if (!raw) return;
+    const norm = raw.replace(/\\/g, "/").split("/").pop().trim();
+    if (!norm) return;
+    apSelected.add(norm);
+    inp.value = "";
+    renderAppPicker();
+  };
+
+  window.pickAppFromFile = async () => {
     if (!api()) return;
     const res = await api().pick_app_file();
-    if (res && res.app && !editorApps.includes(res.app)) {
-      editorApps.push(res.app);
-      renderEditorApps();
+    if (res && res.app) {
+      apSelected.add(res.app);
+      renderAppPicker();
     }
   };
 

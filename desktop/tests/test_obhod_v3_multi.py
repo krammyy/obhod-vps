@@ -94,3 +94,17 @@ class OBHODv3MultiTests(unittest.TestCase):
             with patch.object(updater.urllib.request, "urlopen", return_value=io.BytesIO(body)):
                 with self.assertRaises(ValueError):
                     updater.download_update("https://example.com/OBHOD.exe", Path(tmp), expected_sha256="0" * 64)
+
+    def test_system_apps_extractor_and_listing(self):
+        self.assertEqual(
+            core._extract_exe_from_win_value(r'"C:\Program Files\Google\Chrome\Application\chrome.exe",0'),
+            "chrome.exe",
+        )
+        self.assertEqual(core._extract_exe_from_win_value(r"C:\App\unins000.exe"), "")
+        apps = core.list_system_apps()
+        self.assertIsInstance(apps, list)
+        for item in apps[:10]:
+            self.assertIn("process", item)
+            self.assertIn("name", item)
+            self.assertIn("running", item)
+            self.assertIn("kind", item)
