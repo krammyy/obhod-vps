@@ -33,16 +33,49 @@ jobs:
             "build-tools;37.0.0" \
             "ndk;28.0.13004108"
 
-      - name: Build OBHOD Android APK (otherDebug)
+      - name: Prepare signing keystore (if configured)
+        id: signing
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          LOCAL_PROPERTIES: ${{ secrets.LOCAL_PROPERTIES }}
+        run: |
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$LOCAL_PROPERTIES" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > android/app/release.keystore
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build OBHOD Android APK (release)
+        if: steps.signing.outputs.signed == 'true'
+        working-directory: android
+        env:
+          LOCAL_PROPERTIES: ${{ secrets.LOCAL_PROPERTIES }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleOtherRelease --no-daemon
+
+      - name: Build OBHOD Android APK (debug fallback)
+        if: steps.signing.outputs.signed != 'true'
         working-directory: android
         run: |
           chmod +x gradlew
           ./gradlew :app:assembleOtherDebug --no-daemon
 
-      - name: Upload Android APK artifacts
+      - name: Upload signed release APK artifacts
+        if: steps.signing.outputs.signed == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: OBHOD-android-apk
+          name: OBHOD-android-release-apk
+          path: |
+            android/app/build/outputs/apk/other/release/OBHOD-Android-*-arm64-v8a.apk
+            android/app/build/outputs/apk/other/release/OBHOD-Android-*-universal.apk
+
+      - name: Upload debug APK artifacts
+        if: steps.signing.outputs.signed != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: OBHOD-android-debug-apk
           path: |
             android/app/build/outputs/apk/other/debug/OBHOD-Android-*-arm64-v8a-debug.apk
             android/app/build/outputs/apk/other/debug/OBHOD-Android-*-universal-debug.apk
