@@ -5,21 +5,28 @@ set -eu
 ROOT=$(pwd)
 OUT=${1:-$ROOT/dist}
 VER=$(sed -n 's/^APP_VERSION = "\(.*\)"/\1/p' obhod_core.py | tr -d '\r')
-SITE=${SITE_PACKAGES:?set SITE_PACKAGES to a dir with customtkinter and darkdetect}
+SITE=${SITE_PACKAGES:-}
 STAGE=$(mktemp -d)
 PKG=$STAGE/obhod-vps_${VER}_amd64
-mkdir -p "$PKG/DEBIAN" "$PKG/opt/obhod-vps/lib" "$PKG/usr/bin" "$PKG/usr/share/applications" \
-         "$PKG/usr/share/icons/hicolor/256x256/apps"
+mkdir -p "$PKG/DEBIAN" "$PKG/opt/obhod-vps/lib" "$PKG/opt/obhod-vps/ui" "$PKG/usr/bin" \
+         "$PKG/usr/share/applications" "$PKG/usr/share/icons/hicolor/256x256/apps"
 
-install -m 644 obhod_app.py obhod_core.py obhod_linux.py obhod_gui.py obhod_provision.py \
-    obhod_icons.py obhod_profiles.py obhod_shell.py obhod_awg.py obhod_openvpn.py \
-    obhod_net.py obhod_log.py obhod_failover.py obhod-theme.json obhod-icon.png obhod.ico \
+install -m 644 obhod_app.py obhod_core.py obhod_linux.py obhod_gui.py obhod_webview.py \
+    obhod_updater.py obhod_provision.py obhod_icons.py obhod_profiles.py obhod_shell.py \
+    obhod_awg.py obhod_openvpn.py obhod_net.py obhod_log.py obhod_failover.py \
+    obhod-theme.json obhod-icon.png obhod.ico \
     "$PKG/opt/obhod-vps/"
+install -m 644 ui/index.html ui/obhod-icon.png "$PKG/opt/obhod-vps/ui/"
 if [ -f server.json ]; then
     install -m 644 server.json "$PKG/opt/obhod-vps/server.json"
 fi
 install -m 755 vendor/linux/sing-box "$PKG/opt/obhod-vps/sing-box"
-cp -r "$SITE/customtkinter" "$SITE/darkdetect" "$PKG/opt/obhod-vps/lib/"
+if [ -n "$SITE" ] && [ -d "$SITE/customtkinter" ]; then
+    cp -r "$SITE/customtkinter" "$PKG/opt/obhod-vps/lib/"
+fi
+if [ -n "$SITE" ] && [ -d "$SITE/darkdetect" ]; then
+    cp -r "$SITE/darkdetect" "$PKG/opt/obhod-vps/lib/"
+fi
 find "$PKG/opt/obhod-vps" -name __pycache__ -prune -exec rm -rf {} +
 install -m 644 packaging/linux/obhod-vps.png "$PKG/usr/share/icons/hicolor/256x256/apps/obhod-vps.png"
 
@@ -48,13 +55,13 @@ Version: $VER
 Architecture: amd64
 Maintainer: krammy <noreply@obhod.local>
 Installed-Size: $SIZE
-Depends: python3 (>= 3.11), python3-tk, python3-paramiko, python3-cryptography, python3-pil, python3-pil.imagetk, python3-qrcode, python3-packaging, libcap2-bin, iproute2
+Depends: python3 (>= 3.11), python3-webview | python3-tk, python3-paramiko, python3-cryptography, python3-pil, python3-qrcode, libcap2-bin, iproute2
 Section: net
 Priority: optional
-Description: OBHOD VPS client (sing-box TUN, Hysteria2/Shadowsocks)
- GUI client for personal VPS servers: Work/Home/Privacy modes, several
- servers with switching, one-click provisioning of a new VM over SSH,
- editable direct/proxy lists, QR export for the Android app.
+Description: OBHOD v3 desktop VPN client (multi-VPN, sing-box TUN)
+ Cross-platform monochrome VPN client supporting VLESS, Hysteria2, Trojan,
+ Shadowsocks, VMess, TUIC, WireGuard, AmneziaWG, OpenVPN and obhod:// links,
+ with multi-VPN priority routing, per-app rules, failover and VPS deployment.
 CTRL
 
 cat > "$PKG/DEBIAN/postinst" <<'POST'
