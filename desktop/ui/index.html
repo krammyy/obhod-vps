@@ -581,7 +581,7 @@
       <div style="min-width: 0;">
         <div class="brand-row">
           <span class="brand-title">OBHOD</span>
-          <span id="appVersionBadge" class="badge">v3.0.1</span>
+          <span id="appVersionBadge" class="badge">v3.0.2</span>
         </div>
         <div id="headerSummary" class="o-muted" style="font-size: 12px; margin-top: 2px;">Загрузка…</div>
       </div>
@@ -715,7 +715,7 @@
             </div>
             <div class="update-card">
               <div>
-                <span id="updateCurVer" class="o-mono" style="font-weight: 700;">v3.0.1</span>
+                <span id="updateCurVer" class="o-mono" style="font-weight: 700;">v3.0.2</span>
                 <span id="updateStatus" class="o-muted" style="margin-left: 8px; font-size: 12px;">Актуальная версия</span>
               </div>
               <button id="btnCheckUpdate" class="o-btn o-btn-sm" onclick="checkUpdates()">Проверить обновления</button>
@@ -922,7 +922,7 @@
 
 <script>
   let state = {
-    version: "3.0.1",
+    version: "3.0.2",
     vpns: [],
     options: {},
     log_dir: "",
@@ -982,8 +982,8 @@
   }
 
   function renderHeader() {
-    document.getElementById("appVersionBadge").textContent = "v" + (state.version || "3.0.1");
-    document.getElementById("updateCurVer").textContent = "v" + (state.version || "3.0.1");
+    document.getElementById("appVersionBadge").textContent = "v" + (state.version || "3.0.2");
+    document.getElementById("updateCurVer").textContent = "v" + (state.version || "3.0.2");
     const active = state.vpns.filter(v => v.enabled);
     const strictKs = state.vpns.some(v => !v.enabled && v.kill_switch && v.kill_switch_strict_when_off);
     const onBak = active.filter(v => state.overrides && state.overrides[v.id]);

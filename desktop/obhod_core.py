@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TypeGuard
 
 APP_NAME = "OBHOD"
-APP_VERSION = "3.0.1"
+APP_VERSION = "3.0.2"
 DEVELOPER = "krammy"
 BUNDLED_SERVER_FILE = "server.json"
 TUN_NAME = "obh"

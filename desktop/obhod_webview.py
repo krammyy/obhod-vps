@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections import deque
+import inspect
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -712,7 +714,95 @@ def _centered_geometry(default_w: int = 640, default_h: int = 820) -> tuple[int,
     return default_w, default_h, None, None
 
 
+_WEBVIEW2_CLIENT_GUID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+
+
+def _has_webview2_runtime() -> bool:
+    """Return True if Microsoft Edge WebView2 Runtime is installed on Windows."""
+    if sys.platform != "win32":
+        return True
+    try:
+        import winreg
+    except ImportError:
+        return True
+    subpaths = (
+        (winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{_WEBVIEW2_CLIENT_GUID}"),
+        (winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\Microsoft\EdgeUpdate\Clients\{_WEBVIEW2_CLIENT_GUID}"),
+        (winreg.HKEY_CURRENT_USER, rf"Software\Microsoft\EdgeUpdate\Clients\{_WEBVIEW2_CLIENT_GUID}"),
+    )
+    for root, subkey in subpaths:
+        try:
+            with winreg.OpenKey(root, subkey) as key:
+                pv, _ = winreg.QueryValueEx(key, "pv")
+                val = str(pv or "").strip()
+                if val and val != "0.0.0.0":
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _is_basic_display_adapter() -> bool:
+    """Detect Microsoft Basic Display Adapter on fresh Windows installs without GPU drivers."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class DISPLAY_DEVICEW(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("DeviceName", wintypes.WCHAR * 32),
+                ("DeviceString", wintypes.WCHAR * 128),
+                ("StateFlags", wintypes.DWORD),
+                ("DeviceID", wintypes.WCHAR * 128),
+                ("DeviceKey", wintypes.WCHAR * 128),
+            ]
+
+        user32 = ctypes.windll.user32
+        dev = DISPLAY_DEVICEW()
+        dev.cb = ctypes.sizeof(DISPLAY_DEVICEW)
+        idx = 0
+        while user32.EnumDisplayDevicesW(None, idx, ctypes.byref(dev), 0):
+            idx += 1
+            if dev.StateFlags & 0x00000004:  # DISPLAY_DEVICE_PRIMARY_DEVICE
+                name = (dev.DeviceString or "").lower()
+                return "basic display" in name or "базовый видеоадаптер" in name
+    except Exception:
+        pass
+    return False
+
+
+def _webview_storage_dir() -> Path | None:
+    """Return a writable per-user directory for WebView2 data (%LOCALAPPDATA%\\OBHOD-VPS\\webview2)."""
+    try:
+        base = core.plat.app_dir() if core.plat and hasattr(core.plat, "app_dir") else Path.home() / ".obhod-vps"
+        wv_dir = Path(base) / "webview2"
+        wv_dir.mkdir(parents=True, exist_ok=True)
+        return wv_dir
+    except Exception:
+        return None
+
+
 def run_webview() -> None:
+    if sys.platform == "win32" and not _has_webview2_runtime():
+        core.emit_log("Microsoft Edge WebView2 Runtime не найден — запуск резервного интерфейса", "WARN")
+        import obhod_gui
+        obhod_gui.run_gui()
+        return
+
+    wv_dir = _webview_storage_dir()
+    if sys.platform == "win32":
+        if wv_dir is not None:
+            os.environ["WEBVIEW2_USER_DATA_FOLDER"] = str(wv_dir)
+        if _is_basic_display_adapter():
+            existing_args = os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "").strip()
+            if "--disable-gpu" not in existing_args:
+                os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
+                    f"{existing_args} --disable-gpu".strip()
+                )
+
     import webview
 
     if sys.platform == "win32" and core.plat and hasattr(core.plat, "set_taskbar_identity"):
@@ -788,8 +878,19 @@ def run_webview() -> None:
 
     window.events.closing += on_closing
     bridge.attach(window)
+    start_kwargs: dict[str, object] = {"debug": False}
     try:
-        webview.start(on_started, debug=False)
+        sig_params = inspect.signature(webview.start).parameters
+        if "http_server" in sig_params:
+            start_kwargs["http_server"] = True
+        if wv_dir is not None and "storage_path" in sig_params:
+            start_kwargs["storage_path"] = str(wv_dir)
+        if "private_mode" in sig_params:
+            start_kwargs["private_mode"] = False
+    except Exception:
+        pass
+    try:
+        webview.start(on_started, **start_kwargs)
     finally:
         bridge.shutdown()
         t = tray_holder.get("tray")

@@ -60,6 +60,54 @@ Filename: "{app}\OBHOD.exe"; Description: "{cm:LaunchProgram,OBHOD}"; Flags: now
 [Code]
 var DriverReady, DriverRestart: Boolean;
 
+function IsWebView2Installed: Boolean;
+var Ver: String;
+begin
+  Result := False;
+  if RegQueryStringValue(HKLM, 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Ver <> '') and (Ver <> '0.0.0.0') then
+    Result := True
+  else if RegQueryStringValue(HKLM, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Ver <> '') and (Ver <> '0.0.0.0') then
+    Result := True
+  else if RegQueryStringValue(HKCU, 'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Ver <> '') and (Ver <> '0.0.0.0') then
+    Result := True;
+end;
+
+function IsVcRedistX64Installed: Boolean;
+var Installed: Cardinal;
+begin
+  Result := RegQueryDWordValue(HKLM, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Installed', Installed) and (Installed = 1);
+end;
+
+procedure EnsureDependencies;
+var
+  TmpFile: String;
+  Code: Integer;
+begin
+  if not IsVcRedistX64Installed then begin
+    WizardForm.StatusLabel.Caption := 'Установка Visual C++ Redistributable x64...';
+    try
+      DownloadTemporaryFile('https://aka.ms/vs/17/release/vc_redist.x64.exe', 'vc_redist.x64.exe', '', nil);
+      TmpFile := ExpandConstant('{tmp}\vc_redist.x64.exe');
+      if FileExists(TmpFile) then
+        Exec(TmpFile, '/install /quiet /norestart', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    except
+      // Non-fatal on offline machines; app can still proceed if DLLs are present
+    end;
+  end;
+
+  if not IsWebView2Installed then begin
+    WizardForm.StatusLabel.Caption := 'Установка Microsoft Edge WebView2 Runtime...';
+    try
+      DownloadTemporaryFile('https://go.microsoft.com/fwlink/p/?LinkId=2124703', 'MicrosoftEdgeWebview2Setup.exe', '', nil);
+      TmpFile := ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe');
+      if FileExists(TmpFile) then
+        Exec(TmpFile, '/silent /install', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    except
+      SuppressibleMsgBox('Не удалось скачать Microsoft Edge WebView2 Runtime (нет интернета). OBHOD запустится в резервном режиме.', mbInformation, MB_OK, IDOK);
+    end;
+  end;
+end;
+
 function TapCtl: String;
 begin
   Result := ExpandConstant('{app}\openvpn\bin\tapctl.exe');
@@ -87,6 +135,7 @@ procedure CurStepChanged(Step: TSetupStep);
 var Code: Integer; Guid: String;
 begin
   if Step <> ssPostInstall then exit;
+  EnsureDependencies;
   if not FileExists(TapCtl) then begin
     DriverReady := True;
     exit;
