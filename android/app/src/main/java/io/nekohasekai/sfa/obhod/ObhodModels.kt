@@ -28,6 +28,17 @@ enum class ObhodThemeMode(val wire: String, val labelRu: String) {
     }
 }
 
+enum class VpnKillSwitchScope(val wire: String, val labelRu: String) {
+    ALL("all", "Весь трафик"),
+    VPN_RULES("vpn_rules", "Трафик VPN"),
+    ;
+
+    companion object {
+        fun fromWire(value: String?): VpnKillSwitchScope =
+            entries.firstOrNull { it.wire == value } ?: VPN_RULES
+    }
+}
+
 data class ObhodVpn(
     val id: String = UUID.randomUUID().toString().replace("-", "").take(12),
     val name: String,
@@ -42,6 +53,9 @@ data class ObhodVpn(
     val appPackages: List<String> = emptyList(), // Android package names
     val pingMs: Int? = null,
     val subscriptionInfo: String = "",
+    val killSwitch: Boolean = false,
+    val killSwitchScope: VpnKillSwitchScope = VpnKillSwitchScope.VPN_RULES,
+    val killSwitchStrictWhenOff: Boolean = false,
 ) {
     fun toJson(): JSONObject =
         JSONObject().apply {
@@ -58,6 +72,9 @@ data class ObhodVpn(
             put("appPackages", JSONArray(appPackages))
             if (pingMs != null) put("pingMs", pingMs)
             if (subscriptionInfo.isNotBlank()) put("subscriptionInfo", subscriptionInfo)
+            put("killSwitch", killSwitch)
+            put("killSwitchScope", killSwitchScope.wire)
+            put("killSwitchStrictWhenOff", killSwitchStrictWhenOff)
         }
 
     companion object {
@@ -94,6 +111,9 @@ data class ObhodVpn(
                 appPackages = pkgList,
                 pingMs = if (obj.has("pingMs") && !obj.isNull("pingMs")) obj.optInt("pingMs") else null,
                 subscriptionInfo = obj.optString("subscriptionInfo", ""),
+                killSwitch = obj.optBoolean("killSwitch", false),
+                killSwitchScope = VpnKillSwitchScope.fromWire(obj.optString("killSwitchScope", "vpn_rules")),
+                killSwitchStrictWhenOff = obj.optBoolean("killSwitchStrictWhenOff", false),
             )
         }
     }
