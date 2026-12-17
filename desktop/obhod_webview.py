@@ -36,6 +36,8 @@ class ObhodBridge:
         self._failover = failover.PerVpnFailoverManager()
         self._stop_evt = threading.Event()
         self._lock = threading.Lock()
+        self._tunnel_lock = threading.Lock()
+        self._log_seq = 0
         self._fullscreen = False
         core.set_log_sink(self._on_log)
         core.emit_log(f"OBHOD v{core.APP_VERSION} запущен", "INFO")
@@ -49,6 +51,7 @@ class ObhodBridge:
 
     def _on_log(self, level: str, message: str) -> None:
         with self._lock:
+            self._log_seq += 1
             self._logs.append({
                 "time": time.strftime("%H:%M:%S"),
                 "level": level,
@@ -58,40 +61,48 @@ class ObhodBridge:
     def _telemetry_loop(self) -> None:
         while not self._stop_evt.is_set():
             try:
-                rtt, host = net.probe_tcp(timeout_ms=2000)
-            except Exception:
-                rtt, host = None, "1.1.1.1"
-            with self._lock:
-                self._history.append(rtt)
-            opts = core.get_options()
-            if opts.get("log_level") == "diagnostic":
-                core.emit_log(f"TCP {host}:443 RTT={'—' if rtt is None else str(rtt) + ' мс'}", "NET")
-
-            # Per-VPN failover checks when enabled VPNs have backups
-            self._failover.threshold = int(opts.get("failover_threshold", 3))
-            self._failover.auto_return = bool(opts.get("auto_return", True))
-            enabled_with_bak = [
-                s for s in core.list_servers()
-                if s.get("enabled") and s.get("backup_id") and not core.native_protocol(s)
-            ]
-            changed_any = False
-            for srv in enabled_with_bak:
-                srtt = failover.measure_server_latency(srv, timeout=1.5)
-                self._latencies[srv["id"]] = srtt
-                changed, active_bak = self._failover.record(
-                    srv["id"], srtt, backup_id=str(srv.get("backup_id") or "")
-                )
-                if changed:
-                    changed_any = True
-                    if active_bak:
-                        core.emit_log(f"Failover «{srv['name']}»: переключение на резерв", "WARN")
-                    else:
-                        core.emit_log(f"Failover «{srv['name']}»: основной VPN восстановлен", "OK")
-            if changed_any:
                 try:
-                    core.start_multi_obhod(active_overrides=self._failover.overrides())
-                except Exception as exc:
-                    core.emit_log(f"Ошибка переключения маршрута: {exc}", "ERROR")
+                    rtt, host = net.probe_tunnel_http(timeout_ms=2200)
+                except Exception:
+                    rtt, host = None, "1.1.1.1"
+                with self._lock:
+                    self._history.append(rtt)
+                opts = core.get_options()
+                if opts.get("log_level") == "diagnostic":
+                    core.emit_log(f"TCP {host}:443 RTT={'—' if rtt is None else str(rtt) + ' мс'}", "NET")
+
+                # Per-VPN failover checks when enabled VPNs have backups
+                self._failover.threshold = int(opts.get("failover_threshold", 3))
+                self._failover.auto_return = bool(opts.get("auto_return", True))
+                enabled_with_bak = [
+                    s for s in core.list_servers()
+                    if s.get("enabled") and s.get("backup_id") and not core.native_protocol(s)
+                ]
+                changed_any = False
+                for srv in enabled_with_bak:
+                    try:
+                        srtt = failover.measure_server_latency(srv, timeout=1.5)
+                    except Exception:
+                        srtt = None
+                    with self._lock:
+                        self._latencies[srv["id"]] = srtt
+                    changed, active_bak = self._failover.record(
+                        srv["id"], srtt, backup_id=str(srv.get("backup_id") or "")
+                    )
+                    if changed:
+                        changed_any = True
+                        if active_bak:
+                            core.emit_log(f"Failover «{srv['name']}»: переключение на резерв", "WARN")
+                        else:
+                            core.emit_log(f"Failover «{srv['name']}»: основной VPN восстановлен", "OK")
+                if changed_any:
+                    with self._tunnel_lock:
+                        try:
+                            core.start_multi_obhod(active_overrides=self._failover.overrides())
+                        except Exception as exc:
+                            core.emit_log(f"Ошибка переключения маршрута: {exc}", "ERROR")
+            except Exception as exc:
+                core.emit_log(f"Ошибка телеметрии: {exc}", "WARN")
 
             self._stop_evt.wait(2.5)
 
@@ -108,19 +119,27 @@ class ObhodBridge:
             "status": st.status,
         }
 
-    def get_live_tick(self) -> dict:
+    def get_live_tick(self, last_log_seq: int = -1) -> dict:
         with self._lock:
-            logs = list(self._logs)
-        return {
+            seq = self._log_seq
+            logs = list(self._logs) if seq != last_log_seq else None
+            latencies = dict(self._latencies)
+        res = {
             "telemetry": self._telemetry_snapshot(),
-            "logs": logs,
             "overrides": self._failover.overrides(),
+            "latencies": latencies,
+            "log_seq": seq,
         }
+        if logs is not None:
+            res["logs"] = logs
+        return res
 
     def get_state(self) -> dict:
         opts = core.get_options()
         P = core.plat
         log_dir = str(obhod_log.resolve_log_dir(opts.get("log_dir", ""), P.app_dir())) if P else ""
+        with self._lock:
+            latencies_snap = dict(self._latencies)
         vpns = []
         for s in core.list_servers():
             raw_cfg = s.get("raw_config") or ""
@@ -139,10 +158,14 @@ class ObhodBridge:
                 "mode": s.get("vpn_mode") or "all",
                 "rules": list(s.get("vpn_rules") or []),
                 "raw_config": raw_cfg,
-                "rtt": self._latencies.get(s.get("id", "")),
+                "rtt": latencies_snap.get(s.get("id", "")),
+                "kill_switch": bool(s.get("kill_switch", False)),
+                "kill_switch_scope": s.get("kill_switch_scope") or "vpn_rules",
+                "kill_switch_strict_when_off": bool(s.get("kill_switch_strict_when_off", False)),
             })
         with self._lock:
             logs = list(self._logs)
+            seq = self._log_seq
         return {
             "version": core.APP_VERSION,
             "frameless": False,
@@ -151,6 +174,7 @@ class ObhodBridge:
             "log_dir": log_dir,
             "telemetry": self._telemetry_snapshot(),
             "logs": logs,
+            "log_seq": seq,
             "overrides": self._failover.overrides(),
         }
 
@@ -192,15 +216,22 @@ class ObhodBridge:
         return {"ok": True}
 
     def toggle_vpn(self, vpn_id: str, enabled: bool) -> dict:
-        try:
-            core.update_vpn(vpn_id, enabled=bool(enabled))
-            ok, msg = core.start_multi_obhod(active_overrides=self._failover.overrides())
-            if not ok:
-                core.update_vpn(vpn_id, enabled=not bool(enabled))
-                return {"ok": False, "error": msg}
-            return {"ok": True, "message": msg}
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+        with self._tunnel_lock:
+            try:
+                core.update_vpn(vpn_id, enabled=bool(enabled))
+                ok, msg = core.start_multi_obhod(active_overrides=self._failover.overrides())
+                net.reset_tunnel_probe()
+                if not ok:
+                    core.update_vpn(vpn_id, enabled=not bool(enabled))
+                    return {"ok": False, "error": msg, "enabled": not bool(enabled)}
+                return {
+                    "ok": True,
+                    "message": msg,
+                    "enabled": bool(enabled),
+                    "overrides": self._failover.overrides(),
+                }
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
 
     def set_backup(self, vpn_id: str, backup_id: str) -> dict:
         try:
@@ -210,29 +241,31 @@ class ObhodBridge:
             return {"ok": False, "error": str(exc)}
 
     def toggle_failover_test(self, vpn_id: str) -> dict:
-        srv = next((s for s in core.list_servers() if s.get("id") == vpn_id), None)
-        if not srv or not srv.get("backup_id"):
-            return {"ok": False, "message": "Сначала выбери резервный VPN"}
-        now_bak = self._failover.force_toggle(vpn_id, str(srv["backup_id"]))
-        if srv.get("enabled"):
-            core.start_multi_obhod(active_overrides=self._failover.overrides())
-        msg = f"«{srv['name']}» переключён на резерв" if now_bak else f"«{srv['name']}» возвращён на основной"
-        core.emit_log(msg, "WARN" if now_bak else "OK")
-        return {"ok": True, "message": msg}
+        with self._tunnel_lock:
+            srv = next((s for s in core.list_servers() if s.get("id") == vpn_id), None)
+            if not srv or not srv.get("backup_id"):
+                return {"ok": False, "message": "Сначала выбери резервный VPN"}
+            now_bak = self._failover.force_toggle(vpn_id, str(srv["backup_id"]))
+            if srv.get("enabled"):
+                core.start_multi_obhod(active_overrides=self._failover.overrides())
+            msg = f"«{srv['name']}» переключён на резерв" if now_bak else f"«{srv['name']}» возвращён на основной"
+            core.emit_log(msg, "WARN" if now_bak else "OK")
+            return {"ok": True, "message": msg, "overrides": self._failover.overrides()}
 
     def delete_vpn(self, vpn_id: str) -> dict:
-        try:
-            srv = next((s for s in core.list_servers() if s.get("id") == vpn_id), None)
-            was_on = bool(srv and srv.get("enabled"))
-            core.remove_server(vpn_id)
-            for other in core.list_servers():
-                if other.get("backup_id") == vpn_id:
-                    core.update_vpn(other["id"], backup_id="")
-            if was_on:
-                core.start_multi_obhod(active_overrides=self._failover.overrides())
-            return {"ok": True}
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+        with self._tunnel_lock:
+            try:
+                srv = next((s for s in core.list_servers() if s.get("id") == vpn_id), None)
+                was_on = bool(srv and srv.get("enabled"))
+                core.remove_server(vpn_id)
+                for other in core.list_servers():
+                    if other.get("backup_id") == vpn_id:
+                        core.update_vpn(other["id"], backup_id="")
+                if was_on:
+                    core.start_multi_obhod(active_overrides=self._failover.overrides())
+                return {"ok": True}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
 
     def save_vpn(self, payload: dict) -> dict:
         try:
@@ -242,6 +275,9 @@ class ObhodBridge:
             mode = str(payload.get("mode") or "all")
             rules_raw = str(payload.get("rules") or "")
             rules_list = [r.strip() for r in rules_raw.splitlines() if r.strip()] if mode != "all" else []
+            ks_enabled = bool(payload.get("kill_switch", False))
+            ks_scope = "all" if payload.get("kill_switch_scope") == "all" else "vpn_rules"
+            ks_strict = bool(payload.get("kill_switch_strict_when_off", False))
             if rules_list:
                 core.parse_vpn_rules(rules_list)
 
@@ -249,11 +285,23 @@ class ObhodBridge:
                 srv = next((s for s in core.list_servers() if s.get("id") == vpn_id), None)
                 if srv is None:
                     return {"ok": False, "error": "VPN не найден"}
+                prev_strict = bool(srv.get("kill_switch") and srv.get("kill_switch_strict_when_off"))
                 if raw_cfg and core.native_protocol(srv):
                     core.save_native_config(srv, raw_cfg)
-                core.update_vpn(vpn_id, name=name or srv["name"], vpn_mode=mode, vpn_rules=rules_list, raw_config=raw_cfg)
-                if srv.get("enabled"):
-                    ok, msg = core.start_multi_obhod(active_overrides=self._failover.overrides())
+                core.update_vpn(
+                    vpn_id,
+                    name=name or srv["name"],
+                    vpn_mode=mode,
+                    vpn_rules=rules_list,
+                    raw_config=raw_cfg,
+                    kill_switch=ks_enabled,
+                    kill_switch_scope=ks_scope,
+                    kill_switch_strict_when_off=ks_strict,
+                )
+                if srv.get("enabled") or (ks_enabled and ks_strict) or prev_strict:
+                    with self._tunnel_lock:
+                        ok, msg = core.start_multi_obhod(active_overrides=self._failover.overrides())
+                        net.reset_tunnel_probe()
                     if not ok:
                         return {"ok": False, "error": msg}
                 return {"ok": True}
@@ -319,6 +367,9 @@ class ObhodBridge:
                     vpn_mode=mode,
                     vpn_rules=rules_list,
                     enabled=(idx == 0 and not any(s.get("enabled") for s in core.list_servers())),
+                    kill_switch=ks_enabled,
+                    kill_switch_scope=ks_scope,
+                    kill_switch_strict_when_off=ks_strict,
                 )
             return {"ok": True, "count": len(added)}
         except Exception as exc:
@@ -366,11 +417,13 @@ class ObhodBridge:
     def clear_logs(self) -> dict:
         with self._lock:
             self._logs.clear()
-        return {"ok": True}
+            self._log_seq += 1
+        return {"ok": True, "log_seq": self._log_seq}
 
     def save_settings(self, payload: dict) -> dict:
         try:
             opts = core.get_options()
+            prev_autostart = bool(opts.get("autostart", False))
             lvl = "diagnostic" if payload.get("diagnostic") else "standard"
             validated = core.validate_options(
                 opts.get("transport", "auto"),
@@ -390,21 +443,33 @@ class ObhodBridge:
             except (TypeError, ValueError):
                 validated["failover_threshold"] = 3
             core.save_lists_and_options(core.get_lists(), validated)
-            if core.plat and hasattr(core.plat, "set_autostart"):
-                try:
-                    core.plat.set_autostart(validated["autostart"])
-                except Exception as exc:
-                    core.emit_log(f"Ошибка автозапуска: {exc}", "WARN")
+            if (
+                validated["autostart"] != prev_autostart
+                and core.plat
+                and hasattr(core.plat, "set_autostart")
+            ):
+                want_auto = validated["autostart"]
+
+                def _apply_autostart() -> None:
+                    try:
+                        core.plat.set_autostart(want_auto)
+                    except Exception as exc:
+                        core.emit_log(f"Ошибка автозапуска: {exc}", "WARN")
+
+                threading.Thread(target=_apply_autostart, daemon=True).start()
+            P = core.plat
+            log_dir = str(obhod_log.resolve_log_dir(validated.get("log_dir", ""), P.app_dir())) if P else ""
             core.emit_log("Настройки сохранены", "OK")
-            return {"ok": True}
+            return {"ok": True, "options": validated, "log_dir": log_dir}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
     def ping_all(self) -> dict:
         res = failover.measure_all_servers(core.list_servers())
-        self._latencies.update(res)
+        with self._lock:
+            self._latencies.update(res)
         core.emit_log(f"Пинг обновлён для {len(res)} профилей", "INFO")
-        return {"ok": True}
+        return {"ok": True, "latencies": res}
 
     def check_updates(self) -> dict:
         return updater.check_for_update()
@@ -421,6 +486,7 @@ _THEME_BG = {
     "graphite": "#1a1a1c",
 }
 _TRANSPARENT_ICON_HANDLE = None
+_APP_ICON_HANDLE = None
 
 
 def _find_our_hwnd(window) -> int:
@@ -461,6 +527,46 @@ def _find_our_hwnd(window) -> int:
         return 0
 
 
+def _load_app_icon_handle() -> int:
+    """Load real obhod.ico as a Win32 HICON for Taskbar / Alt+Tab."""
+    global _APP_ICON_HANDLE
+    if _APP_ICON_HANDLE:
+        return _APP_ICON_HANDLE
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        ico = None
+        if core.plat and hasattr(core.plat, "ensure_icon_file"):
+            ico = core.plat.ensure_icon_file()
+        if not ico or not Path(ico).is_file():
+            cand = core.resource_dir() / "obhod.ico"
+            if cand.is_file():
+                ico = cand
+        if not ico or not Path(ico).is_file():
+            return 0
+        user32 = ctypes.windll.user32
+        user32.LoadImageW.argtypes = [
+            wintypes.HINSTANCE,
+            wintypes.LPCWSTR,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.LoadImageW.restype = wintypes.HANDLE
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x0010
+        LR_DEFAULTSIZE = 0x0040
+        hicon = user32.LoadImageW(None, str(ico), IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE)
+        if hicon:
+            _APP_ICON_HANDLE = int(hicon)
+            return _APP_ICON_HANDLE
+    except Exception:
+        pass
+    return 0
+
+
 def _apply_win_caption_theme(window, theme: str, *, hide_icon: bool = False) -> None:
     """Keep native Windows frame (resize/snap/maximize) and apply seamless titlebar."""
     if sys.platform != "win32":
@@ -476,7 +582,21 @@ def _apply_win_caption_theme(window, theme: str, *, hide_icon: bool = False) -> 
         user32 = ctypes.windll.user32
         dwmapi = ctypes.windll.dwmapi
 
-        # Hide titlebar icon cleanly using a transparent 16x16 Win32 icon
+        # Always assign the real OBHOD icon to ICON_BIG / GCLP_HICON so the
+        # Windows Taskbar and Alt+Tab always display the crisp app icon.
+        WM_SETICON = 0x0080
+        GCLP_HICON = -14
+        GCLP_HICONSM = -34
+        SWP_FLAGS = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020
+        app_hicon = _load_app_icon_handle()
+        if app_hicon:
+            user32.SendMessageW(hwnd, WM_SETICON, 1, app_hicon)  # ICON_BIG -> Taskbar / Alt+Tab
+            try:
+                user32.SetClassLongPtrW(hwnd, GCLP_HICON, app_hicon)
+            except Exception:
+                pass
+
+        # Hide only the small titlebar caption icon using a transparent 16x16 icon
         if hide_icon:
             if not _TRANSPARENT_ICON_HANDLE:
                 and_mask = (ctypes.c_ubyte * (16 * 16 // 8))(*([0xFF] * 32))
@@ -484,17 +604,9 @@ def _apply_win_caption_theme(window, theme: str, *, hide_icon: bool = False) -> 
                 user32.CreateIcon.restype = wintypes.HANDLE
                 _TRANSPARENT_ICON_HANDLE = user32.CreateIcon(None, 16, 16, 1, 32, and_mask, xor_mask)
             if _TRANSPARENT_ICON_HANDLE:
-                WM_SETICON = 0x0080
-                GCLP_HICONSM = -34
-                GWL_EXSTYLE = -20
-                WS_EX_DLGMODALFRAME = 0x00000001
-                SWP_FLAGS = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020
-                user32.SendMessageW(hwnd, WM_SETICON, 0, _TRANSPARENT_ICON_HANDLE)
-                user32.SendMessageW(hwnd, WM_SETICON, 2, _TRANSPARENT_ICON_HANDLE)
+                user32.SendMessageW(hwnd, WM_SETICON, 0, _TRANSPARENT_ICON_HANDLE)  # ICON_SMALL -> titlebar
                 try:
                     user32.SetClassLongPtrW(hwnd, GCLP_HICONSM, _TRANSPARENT_ICON_HANDLE)
-                    ex = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
-                    user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_DLGMODALFRAME)
                 except Exception:
                     pass
                 user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FLAGS)
@@ -602,6 +714,12 @@ def _centered_geometry(default_w: int = 640, default_h: int = 820) -> tuple[int,
 
 def run_webview() -> None:
     import webview
+
+    if sys.platform == "win32" and core.plat and hasattr(core.plat, "set_taskbar_identity"):
+        try:
+            core.plat.set_taskbar_identity()
+        except Exception:
+            pass
 
     ui_dir = _ui_dir()
     logo_dst = ui_dir / "obhod-icon.png"

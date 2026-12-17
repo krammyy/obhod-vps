@@ -120,7 +120,7 @@
       border: 1px solid var(--o-border-strong);
       position: relative;
       cursor: pointer;
-      transition: background 0.15s ease, border-color 0.15s ease;
+      transition: background 0.18s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.18s ease, opacity 0.15s ease;
       flex-shrink: 0;
     }
     .o-switch::after {
@@ -132,7 +132,8 @@
       height: 14px;
       border-radius: 999px;
       background: var(--o-muted);
-      transition: transform 0.15s ease, background 0.15s ease;
+      transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), background 0.18s ease;
+      will-change: transform;
     }
     .o-switch[data-on="true"] {
       background: var(--o-inv-bg);
@@ -141,6 +142,128 @@
     .o-switch[data-on="true"]::after {
       transform: translateX(18px);
       background: var(--o-inv-ink);
+    }
+    .o-switch[data-busy="true"] {
+      opacity: 0.6;
+      pointer-events: none;
+    }
+    @keyframes obhod-pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.45; }
+    }
+    .badge-busy {
+      animation: obhod-pulse 0.95s ease-in-out infinite;
+    }
+
+    /* Subtle heartbeat + soft glow on telemetry dot */
+    @keyframes heartbeat-core {
+      0%, 100% { transform: scale(1); }
+      14% { transform: scale(1.14); }
+      26% { transform: scale(0.98); }
+      40% { transform: scale(1.08); }
+      56% { transform: scale(1); }
+    }
+    @keyframes heartbeat-halo {
+      0% { transform: scale(1); opacity: 0.42; }
+      25% { transform: scale(1.85); opacity: 0.16; }
+      55% { transform: scale(2.05); opacity: 0; }
+      100% { transform: scale(2.05); opacity: 0; }
+    }
+    .heart-dot {
+      position: relative;
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      background: var(--o-ink);
+      display: inline-block;
+      flex-shrink: 0;
+      opacity: 0.24;
+      box-shadow: 0 0 0 0 transparent;
+      transition: opacity 0.45s ease, box-shadow 0.45s ease;
+    }
+    .heart-dot::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: 999px;
+      background: var(--o-ink);
+      opacity: 0;
+      pointer-events: none;
+    }
+    .heart-dot[data-on="true"] {
+      opacity: 1;
+      box-shadow: 0 0 7px 1px rgba(255, 255, 255, 0.42), 0 0 12px 2px rgba(255, 255, 255, 0.15);
+      animation: heartbeat-core 1.5s cubic-bezier(0.25, 0.1, 0.25, 1) infinite;
+    }
+    .obhod-shell[data-theme="light"] .heart-dot[data-on="true"] {
+      box-shadow: 0 0 6px 1px rgba(14, 14, 14, 0.3), 0 0 10px 2px rgba(14, 14, 14, 0.12);
+    }
+    .heart-dot[data-on="true"]::after {
+      animation: heartbeat-halo 1.5s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+    }
+
+    .vpn-ping {
+      font-family: var(--o-font-mono);
+      font-size: 11px;
+      line-height: 1;
+      padding-bottom: 2px;
+      border-bottom: 1px solid var(--o-border-strong);
+      color: var(--o-ink);
+      transition: color 0.18s ease, border-color 0.18s ease;
+    }
+    .vpn-ping[data-dim="true"] {
+      color: var(--o-muted);
+      border-bottom-color: var(--o-border);
+    }
+
+    .ks-acc {
+      display: grid;
+      grid-template-rows: 0fr;
+      opacity: 0;
+      transition: grid-template-rows 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease, margin-top 0.18s ease;
+      margin-top: 0;
+    }
+    .ks-acc[data-open="true"] {
+      grid-template-rows: 1fr;
+      opacity: 1;
+      margin-top: 10px;
+    }
+    .ks-acc > div { overflow: hidden; }
+
+    .about-card {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--o-surface);
+      border: 1px solid var(--o-border);
+      border-radius: 4px;
+      padding: 10px 12px;
+      cursor: pointer;
+      color: var(--o-ink);
+      text-decoration: none;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .about-card:hover {
+      border-color: var(--o-border-strong);
+      background: var(--o-hover);
+    }
+    .about-icon {
+      width: 36px;
+      height: 36px;
+      border-radius: 4px;
+      background: var(--o-surface-2);
+      border: 1px solid var(--o-border);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .back-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 600;
     }
 
     /* Seamless frameless top strip (no OS titlebar icon/text) */
@@ -288,6 +411,7 @@
       display: flex;
       flex-direction: column;
       gap: 11px;
+      transition: background 0.18s ease, border-color 0.18s ease;
     }
     .vpn-card[data-on="true"] { background: var(--o-surface-2); border-color: var(--o-border-strong); }
     .vpn-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
@@ -304,8 +428,16 @@
       padding-top: 10px;
       border-top: 1px solid var(--o-border);
     }
-    .backup-row { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 220px; }
-    .backup-row select { flex: 1; max-width: 300px; }
+    .backup-row { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 200px; }
+    .backup-row select { flex: 1; max-width: 300px; height: 30px; padding: 0 9px; }
+    .vpn-bottom .o-btn {
+      height: 30px;
+      padding: 0 11px;
+      font-size: 12px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
 
     /* Settings 2-column layout */
     .settings-grid {
@@ -443,13 +575,13 @@
   </div>
 
   <!-- Top App Bar -->
-  <header class="app-header pywebview-drag-region">
+  <header class="app-header">
     <div class="brand">
       <img src="obhod-icon.png" alt="OBHOD" class="brand-logo" />
       <div style="min-width: 0;">
         <div class="brand-row">
           <span class="brand-title">OBHOD</span>
-          <span id="appVersionBadge" class="badge">v3.0.0</span>
+          <span id="appVersionBadge" class="badge">v3.0.1</span>
         </div>
         <div id="headerSummary" class="o-muted" style="font-size: 12px; margin-top: 2px;">Загрузка…</div>
       </div>
@@ -467,7 +599,7 @@
       <section class="telemetry-box">
         <div class="telemetry-head">
           <div class="telemetry-left">
-            <span id="liveDot" class="dot"></span>
+            <span id="liveDot" class="heart-dot" data-on="false"></span>
             <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;">Телеметрия сети</span>
             <span id="telemetryHeadline" class="o-mono" style="font-weight: 700;">—</span>
             <span id="telemetrySub" class="o-mono o-muted" style="font-size: 12px;">Измерение…</span>
@@ -495,11 +627,19 @@
   <main id="page-settings" class="page hidden">
     <div class="stack">
       <div class="sec-head" style="padding-bottom: 10px; border-bottom: 1px solid var(--o-border);">
-        <div>
-          <h2 class="sec-title" style="font-size: 16px;">Настройки OBHOD</h2>
-          <p class="sec-sub">Безопасность, поведение при сбоях, тема, логи и автообновление.</p>
+        <div style="display: flex; align-items: center; gap: 12px;">
+          <button class="o-btn back-btn" onclick="setPage('main')">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M19 12H5M12 19l-7-7 7-7"/>
+            </svg>
+            <span>Назад</span>
+          </button>
+          <div>
+            <h2 class="sec-title" style="font-size: 16px;">Настройки OBHOD</h2>
+            <p class="sec-sub">Поведение при сбоях, тема, сеть, логи и автообновление.</p>
+          </div>
         </div>
-        <button class="o-btn-inv" onclick="saveSettings()">Сохранить настройки</button>
+        <button id="btnSaveSettings" class="o-btn-inv" onclick="saveSettings()">Сохранить настройки</button>
       </div>
 
       <div class="settings-grid">
@@ -517,14 +657,6 @@
           </div>
 
           <div class="setting-row setting-row-sep">
-            <div>
-              <div class="setting-label">Kill Switch (Firewall / nftables)</div>
-              <div class="setting-desc">Блокирует утечку трафика при обрыве, оставляя доступ к локальной сети.</div>
-            </div>
-            <div id="swKillSwitch" class="o-switch" data-on="false"></div>
-          </div>
-
-          <div class="setting-row">
             <div>
               <div class="setting-label">Автовозврат на основной VPN</div>
               <div class="setting-desc">Возвращать трафик с резервного на основной, когда он снова доступен.</div>
@@ -583,10 +715,26 @@
             </div>
             <div class="update-card">
               <div>
-                <span id="updateCurVer" class="o-mono" style="font-weight: 700;">v3.0.0</span>
+                <span id="updateCurVer" class="o-mono" style="font-weight: 700;">v3.0.1</span>
                 <span id="updateStatus" class="o-muted" style="margin-left: 8px; font-size: 12px;">Актуальная версия</span>
               </div>
               <button id="btnCheckUpdate" class="o-btn o-btn-sm" onclick="checkUpdates()">Проверить обновления</button>
+            </div>
+
+            <!-- About App (GitHub) -->
+            <div class="about-card" onclick="openGithubRepo()">
+              <div style="display: flex; align-items: center; gap: 11px; min-width: 0; flex: 1;">
+                <span class="about-icon">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.06 11.06 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.26 5.67.41.36.78 1.07.78 2.15 0 1.55-.01 2.8-.01 3.18 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/>
+                  </svg>
+                </span>
+                <div style="min-width: 0; flex: 1;">
+                  <div class="setting-label" style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">О приложении</div>
+                  <div class="o-mono o-muted" style="font-size: 11px; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">github.com/krammyy/obhod-vps</div>
+                </div>
+              </div>
+              <span class="badge" style="flex-shrink: 0;">GitHub ↗</span>
             </div>
           </div>
         </div>
@@ -696,11 +844,42 @@
         </div>
       </div>
 
+      <div style="display: flex; flex-direction: column; gap: 8px; padding-top: 12px; border-top: 1px solid var(--o-border);">
+        <div class="setting-row">
+          <div>
+            <div class="o-muted" style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em;">3. Kill Switch для этого VPN</div>
+            <div class="setting-desc">При обрыве блокирует утечку в обычную сеть, не затрагивая другие VPN.</div>
+          </div>
+          <div id="edKsSwitch" class="o-switch" data-on="false"></div>
+        </div>
+        <div id="edKsAcc" class="ks-acc" data-open="false">
+          <div>
+            <div style="background: var(--o-surface-2); border: 1px solid var(--o-border); border-radius: 3px; padding: 10px 12px; display: flex; flex-direction: column; gap: 10px;">
+              <div style="display: flex; flex-direction: column; gap: 6px;">
+                <div class="o-muted" style="font-size: 11px;">Что блокировать при сбое:</div>
+                <div class="grid-2">
+                  <button type="button" class="ed-ks-scope o-btn" data-ks-scope="all">Весь трафик</button>
+                  <button type="button" class="ed-ks-scope o-btn" data-ks-scope="vpn_rules">Трафик VPN</button>
+                </div>
+              </div>
+              <div class="setting-row setting-row-sep" style="padding-top: 8px;">
+                <div>
+                  <div class="setting-label">Блокировать, пока VPN выкл</div>
+                  <div class="setting-desc">Zero-leak: не пускать в сеть даже при ручном выключении</div>
+                </div>
+                <div id="edKsStrict" class="o-switch" data-on="false"></div>
+              </div>
+              <div id="edKsSummary" class="hint-box" style="background: var(--o-surface); color: var(--o-ink-2);"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 10px; border-top: 1px solid var(--o-border);">
-        <button id="btnPickApp" type="button" class="o-btn" onclick="openAppPicker()">Выбрать приложения</button>
+        <button id="btnPickApp" type="button" class="o-btn" style="height: 32px; display: inline-flex; align-items: center;" onclick="openAppPicker()">Выбрать приложения</button>
         <div style="display: flex; align-items: center; gap: 8px; margin-left: auto;">
-          <button class="o-btn" onclick="closeEditor()">Отмена</button>
-          <button id="btnSaveEditor" class="o-btn-inv" onclick="saveEditor()">Сохранить</button>
+          <button class="o-btn" style="height: 32px; display: inline-flex; align-items: center;" onclick="closeEditor()">Отмена</button>
+          <button id="btnSaveEditor" class="o-btn-inv" style="height: 32px; display: inline-flex; align-items: center;" onclick="saveEditor()">Сохранить</button>
         </div>
       </div>
     </div>
@@ -743,19 +922,28 @@
 
 <script>
   let state = {
-    version: "3.0.0",
+    version: "3.0.1",
     vpns: [],
     options: {},
     log_dir: "",
     telemetry: { history: [], current: null, avg: null, jitter: null, loss: null, status: "Измерение…" },
     logs: [],
+    log_seq: -1,
     overrides: {},
   };
   let currentPage = "main";
   let editingId = null;
   let editorMode = "all";
   let editorApps = [];
+  let editorKsEnabled = false;
+  let editorKsScope = "vpn_rules";
+  let editorKsStrict = false;
   let toastTimer = null;
+  let busyVpns = new Set();
+  let lastLogSeq = -1;
+  let lastLogDiag = null;
+  let tickTimer = null;
+  let tickInFlight = false;
 
   const shell = document.getElementById("shell");
   const api = () => window.pywebview && window.pywebview.api;
@@ -794,22 +982,25 @@
   }
 
   function renderHeader() {
-    document.getElementById("appVersionBadge").textContent = "v" + (state.version || "3.0.0");
-    document.getElementById("updateCurVer").textContent = "v" + (state.version || "3.0.0");
+    document.getElementById("appVersionBadge").textContent = "v" + (state.version || "3.0.1");
+    document.getElementById("updateCurVer").textContent = "v" + (state.version || "3.0.1");
     const active = state.vpns.filter(v => v.enabled);
+    const strictKs = state.vpns.some(v => !v.enabled && v.kill_switch && v.kill_switch_strict_when_off);
     const onBak = active.filter(v => state.overrides && state.overrides[v.id]);
-    document.getElementById("headerSummary").textContent = active.length
-      ? `Активно ${active.length} VPN (${active.map(v => v.name).join(" + ")})${onBak.length ? " · резерв: " + onBak.length : ""}`
-      : "Все VPN выключены · трафик идёт напрямую";
-    document.getElementById("telemetryActiveTag").textContent = active.length
-      ? `TUN obh0 · активно ${active.length}`
-      : "TUN выкл";
-    document.getElementById("liveDot").style.opacity = active.length ? "1" : "0.25";
+    const n = active.length;
+    const verb = (n % 10 === 1 && n % 100 !== 11) ? "Подключен" : "Подключено";
+    document.getElementById("headerSummary").textContent = n
+      ? `${verb} · ${n} VPN (${active.map(v => v.name).join(" + ")})${onBak.length ? " · резерв: " + onBak.length : ""}`
+      : (strictKs ? "Kill Switch активен" : "Все VPN выключены · трафик идёт напрямую");
+    document.getElementById("telemetryActiveTag").textContent = n
+      ? `TUN obh0 · активно ${n}`
+      : (strictKs ? "TUN obh0 · KS" : "TUN выкл");
+    document.getElementById("liveDot").dataset.on = String(n > 0 || strictKs);
 
     const btn = document.getElementById("btnHeaderSettings");
     const inSet = currentPage === "settings";
     btn.className = inSet ? "o-btn-inv" : "o-btn";
-    btn.textContent = inSet ? "← Главная" : "Настройки";
+    btn.textContent = inSet ? "Главная" : "Настройки";
   }
 
   function renderTelemetry() {
@@ -874,94 +1065,181 @@
     ctx.fillText(Math.round(maxV) + " ms", 4, 11);
   }
 
+  function _statusBadgeHtml(v, activeBak, isBusy) {
+    let mainBadge;
+    if (isBusy) {
+      mainBadge = `<span class="badge badge-inv badge-busy">${v.enabled ? "ЗАПУСК…" : "ВЫКЛ…"}</span>`;
+    } else if (!v.enabled) {
+      mainBadge = `<span class="badge">ВЫКЛ</span>`;
+    } else if (activeBak) {
+      mainBadge = `<span class="badge badge-inv">РЕЗЕРВ: ${escapeHtml(activeBak.name)}</span>`;
+    } else {
+      mainBadge = `<span class="badge badge-inv">ВКЛ</span>`;
+    }
+    if (v.kill_switch) {
+      const strictLocked = !v.enabled && v.kill_switch_strict_when_off;
+      mainBadge += ` <span class="badge ${strictLocked ? "badge-inv" : ""}">${strictLocked ? "KS БЛОК" : "KS"}</span>`;
+    }
+    return mainBadge;
+  }
+
+  function _updateVpnCard(card, v, byId) {
+    const activeBakId = state.overrides && state.overrides[v.id];
+    const activeBak = activeBakId ? byId[activeBakId] : null;
+    const isBusy = busyVpns.has(v.id);
+
+    card.dataset.on = String(!!v.enabled);
+
+    const nameEl = card.querySelector("[data-role='name']");
+    if (nameEl) nameEl.textContent = v.name;
+    const protoEl = card.querySelector("[data-role='proto']");
+    if (protoEl) protoEl.textContent = v.proto;
+    const modeEl = card.querySelector("[data-role='mode']");
+    if (modeEl) modeEl.textContent = modeBadge(v.mode);
+    const statusWrap = card.querySelector("[data-role='status']");
+    if (statusWrap) statusWrap.innerHTML = _statusBadgeHtml(v, activeBak, isBusy);
+    const sumEl = card.querySelector("[data-role='summary']");
+    if (sumEl) sumEl.textContent = modeSummary(v);
+    const hostEl = card.querySelector("[data-role='host']");
+    if (hostEl) {
+      hostEl.textContent = (v.host || "") + (activeBak ? " → резерв " + (activeBak.host || activeBak.name) : "");
+    }
+    const rttEl = card.querySelector("[data-role='rtt']");
+    if (rttEl) {
+      rttEl.className = "vpn-ping";
+      rttEl.dataset.dim = String(!v.enabled);
+      rttEl.textContent = v.rtt != null ? v.rtt + " мс" : "—";
+    }
+    const sw = card.querySelector(`[data-toggle="${v.id}"]`);
+    if (sw) {
+      sw.dataset.on = String(!!v.enabled);
+      sw.dataset.busy = String(isBusy);
+    }
+
+    const sel = card.querySelector(`[data-backup="${v.id}"]`);
+    if (sel && document.activeElement !== sel) {
+      const bakOpts = `<option value="">Без резерва</option>` +
+        state.vpns.filter(x => x.id !== v.id).map(x =>
+          `<option value="${x.id}" ${x.id === v.backup_id ? "selected" : ""}>${escapeHtml(x.name)} (${escapeHtml(x.proto)}${x.rtt != null ? " · " + x.rtt + " мс" : ""})</option>`
+        ).join("");
+      if (sel._lastOpts !== bakOpts) {
+        sel.innerHTML = bakOpts;
+        sel._lastOpts = bakOpts;
+      }
+      if (sel.value !== (v.backup_id || "")) {
+        sel.value = v.backup_id || "";
+      }
+    }
+  }
+
   function renderVpnList() {
     const list = document.getElementById("vpnList");
-    list.innerHTML = "";
     if (!state.vpns.length) {
       list.innerHTML = `<div class="telemetry-box" style="text-align: center; padding: 32px; color: var(--o-muted);">VPN пока не добавлены. Нажми «+ Добавить VPN», чтобы вставить ссылку, подписку или конфиг.</div>`;
       return;
     }
 
     const byId = Object.fromEntries(state.vpns.map(v => [v.id, v]));
+    const existingCards = Array.from(list.querySelectorAll(":scope > .vpn-card[data-vpn-id]"));
+    const sameOrder =
+      existingCards.length === state.vpns.length &&
+      existingCards.every((el, idx) => el.dataset.vpnId === state.vpns[idx].id);
+
+    if (sameOrder) {
+      state.vpns.forEach((v, idx) => _updateVpnCard(existingCards[idx], v, byId));
+      return;
+    }
+
+    list.innerHTML = "";
     state.vpns.forEach(v => {
-      const bak = v.backup_id ? byId[v.backup_id] : null;
-      const activeBakId = state.overrides && state.overrides[v.id];
-      const activeBak = activeBakId ? byId[activeBakId] : null;
-
-      const bakOpts = `<option value="">Без резерва</option>` +
-        state.vpns.filter(x => x.id !== v.id).map(x =>
-          `<option value="${x.id}" ${x.id === v.backup_id ? "selected" : ""}>${escapeHtml(x.name)} (${escapeHtml(x.proto)}${x.rtt != null ? " · " + x.rtt + " мс" : ""})</option>`
-        ).join("");
-
-      const statusBadge = !v.enabled
-        ? `<span class="badge">ВЫКЛ</span>`
-        : (activeBak
-            ? `<span class="badge badge-inv">РЕЗЕРВ: ${escapeHtml(activeBak.name)}</span>`
-            : `<span class="badge badge-inv">ВКЛ</span>`);
-
+      const vpnId = v.id;
       const card = document.createElement("div");
       card.className = "vpn-card";
+      card.dataset.vpnId = vpnId;
       card.dataset.on = String(!!v.enabled);
       card.innerHTML = `
         <div class="vpn-top">
           <div class="vpn-meta">
             <div class="vpn-title-row">
-              <span class="vpn-name">${escapeHtml(v.name)}</span>
-              <span class="badge">${escapeHtml(v.proto)}</span>
-              <span class="badge">${modeBadge(v.mode)}</span>
-              ${statusBadge}
+              <span class="vpn-name" data-role="name"></span>
+              <span class="badge" data-role="proto"></span>
+              <span class="badge" data-role="mode"></span>
+              <span data-role="status"></span>
             </div>
-            <div class="o-ink-2" style="font-size: 12px;">${escapeHtml(modeSummary(v))}</div>
-            <div class="o-muted o-mono" style="font-size: 11px;">
-              ${escapeHtml(v.host || "")}${activeBak ? " → резерв " + escapeHtml(activeBak.host || activeBak.name) : ""}
-            </div>
+            <div class="o-ink-2" style="font-size: 12px;" data-role="summary"></div>
+            <div class="o-muted o-mono" style="font-size: 11px;" data-role="host"></div>
           </div>
           <div class="vpn-right">
-            <span class="o-mono ${v.enabled ? '' : 'o-muted'}" style="font-size: 12px;">${v.rtt != null ? v.rtt + " мс" : "—"}</span>
-            <div class="o-switch" data-on="${!!v.enabled}" data-toggle="${v.id}"></div>
+            <span class="o-mono" style="font-size: 12px;" data-role="rtt">—</span>
+            <div class="o-switch" data-on="${!!v.enabled}" data-toggle="${vpnId}"></div>
           </div>
         </div>
 
         <div class="vpn-bottom">
           <div class="backup-row">
             <span class="o-muted" style="font-size: 11px; flex-shrink: 0;">Резервный:</span>
-            <select class="o-input" data-backup="${v.id}">${bakOpts}</select>
-            ${v.backup_id ? `<button class="o-btn o-btn-sm" data-fail="${v.id}">${activeBak ? "Восст." : "Тест сбоя"}</button>` : ""}
+            <select class="o-input" data-backup="${vpnId}"></select>
           </div>
           <div class="row-actions">
-            <button class="o-btn o-btn-sm" data-edit="${v.id}">Редактировать</button>
-            <button class="o-btn o-btn-sm o-muted" data-del="${v.id}">Удалить</button>
+            <button class="o-btn" data-edit="${vpnId}">Изменить</button>
+            <button class="o-btn o-muted" data-del="${vpnId}">Удалить</button>
           </div>
         </div>
       `;
 
-      card.querySelector(`[data-toggle="${v.id}"]`).addEventListener("click", async () => {
-        if (!api()) return;
-        const res = await api().toggle_vpn(v.id, !v.enabled);
-        if (res && res.error) showToast(res.error);
-        await refreshState();
+      _updateVpnCard(card, v, byId);
+
+      card.querySelector(`[data-toggle="${vpnId}"]`).addEventListener("click", async () => {
+        if (!api() || busyVpns.has(vpnId)) return;
+        const cur = state.vpns.find(x => x.id === vpnId);
+        if (!cur) return;
+        const prevEnabled = !!cur.enabled;
+        const nextEnabled = !prevEnabled;
+
+        // Optimistic immediate UI update so switch animates smoothly right away
+        cur.enabled = nextEnabled;
+        busyVpns.add(vpnId);
+        _updateVpnCard(card, cur, Object.fromEntries(state.vpns.map(x => [x.id, x])));
+        renderHeader();
+
+        try {
+          const res = await api().toggle_vpn(vpnId, nextEnabled);
+          busyVpns.delete(vpnId);
+          if (!res || res.ok === false || res.error) {
+            cur.enabled = prevEnabled;
+            if (res && res.error) showToast(res.error);
+          } else {
+            cur.enabled = res.enabled !== undefined ? !!res.enabled : nextEnabled;
+            if (res.overrides) state.overrides = res.overrides;
+          }
+        } catch (err) {
+          busyVpns.delete(vpnId);
+          cur.enabled = prevEnabled;
+          showToast(String(err || "Ошибка переключения VPN"));
+        }
+        _updateVpnCard(card, cur, Object.fromEntries(state.vpns.map(x => [x.id, x])));
+        renderHeader();
       });
 
-      card.querySelector(`[data-backup="${v.id}"]`).addEventListener("change", async e => {
+      card.querySelector(`[data-backup="${vpnId}"]`).addEventListener("change", async e => {
         if (!api()) return;
-        await api().set_backup(v.id, e.target.value);
-        await refreshState();
-      });
-
-      const failBtn = card.querySelector(`[data-fail="${v.id}"]`);
-      if (failBtn) {
-        failBtn.addEventListener("click", async () => {
-          if (!api()) return;
-          const res = await api().toggle_failover_test(v.id);
-          if (res && res.message) showToast(res.message);
+        const cur = state.vpns.find(x => x.id === vpnId);
+        const nextBak = e.target.value;
+        if (cur) {
+          cur.backup_id = nextBak;
+          _updateVpnCard(card, cur, Object.fromEntries(state.vpns.map(x => [x.id, x])));
+        }
+        const res = await api().set_backup(vpnId, nextBak);
+        if (res && res.error) {
+          showToast(res.error);
           await refreshState();
-        });
-      }
+        }
+      });
 
-      card.querySelector(`[data-edit="${v.id}"]`).addEventListener("click", () => openEditor(v.id));
-      card.querySelector(`[data-del="${v.id}"]`).addEventListener("click", async () => {
+      card.querySelector(`[data-edit="${vpnId}"]`).addEventListener("click", () => openEditor(vpnId));
+      card.querySelector(`[data-del="${vpnId}"]`).addEventListener("click", async () => {
         if (!api()) return;
-        const res = await api().delete_vpn(v.id);
+        const res = await api().delete_vpn(vpnId);
         if (res && res.error) showToast(res.error);
         await refreshState();
       });
@@ -972,7 +1250,6 @@
 
   function renderSettings() {
     const o = state.options || {};
-    document.getElementById("swKillSwitch").dataset.on = String(!!o.kill_switch);
     document.getElementById("swAutoReturn").dataset.on = String(o.auto_return !== false);
     document.getElementById("swAutostart").dataset.on = String(!!o.autostart);
     const diag = o.log_level === "diagnostic";
@@ -988,14 +1265,23 @@
     badge.className = diag ? "badge badge-inv" : "badge";
   }
 
-  function renderLogs() {
+  window.openGithubRepo = () => {
+    if (api()) api().open_url("https://github.com/krammyy/obhod-vps");
+  };
+
+  function renderLogs(force = false) {
     const box = document.getElementById("consoleLog");
     const diag = (state.options || {}).log_level === "diagnostic";
+    const seq = state.log_seq != null ? state.log_seq : -1;
+    if (!force && seq === lastLogSeq && diag === lastLogDiag) return;
+    const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+    lastLogSeq = seq;
+    lastLogDiag = diag;
     const visible = (state.logs || []).filter(e => diag || e.level !== "NET");
     box.innerHTML = visible.map(e =>
       `<div><span class="o-muted">[${escapeHtml(e.time)}] [${escapeHtml(e.level)}]</span> ${escapeHtml(e.msg)}</div>`
     ).join("") || `<div class="o-muted">Журнал пуст.</div>`;
-    box.scrollTop = box.scrollHeight;
+    if (nearBottom || force) box.scrollTop = box.scrollHeight;
   }
 
   function escapeHtml(s) {
@@ -1012,7 +1298,7 @@
     renderTelemetry();
     renderVpnList();
     renderSettings();
-    renderLogs();
+    if (currentPage === "settings") renderLogs(true);
   }
 
   // ── Page & Controls ─────────────────────────────────────────
@@ -1021,8 +1307,8 @@
     document.getElementById("page-main").classList.toggle("hidden", page !== "main");
     document.getElementById("page-settings").classList.toggle("hidden", page !== "settings");
     renderHeader();
-    if (page === "main") setTimeout(drawGraph, 20);
-    if (page === "settings") renderLogs();
+    if (page === "main") requestAnimationFrame(drawGraph);
+    if (page === "settings") renderLogs(true);
   };
 
   document.getElementById("btnHeaderSettings").addEventListener("click", () => {
@@ -1030,10 +1316,11 @@
   });
 
   document.querySelectorAll(".theme-btn").forEach(btn => {
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", () => {
       const next = btn.dataset.themeBtn;
+      state.options = Object.assign({}, state.options, { theme: next });
       applyTheme(next);
-      if (api()) await api().set_theme(next);
+      if (api()) api().set_theme(next).catch(() => {});
     });
   });
 
@@ -1044,17 +1331,26 @@
     }
   });
 
-  ["swKillSwitch", "swAutoReturn", "swAutostart", "swDiag", "swAutoUpdate"].forEach(id => {
+  ["swAutoReturn", "swAutostart", "swDiag", "swAutoUpdate"].forEach(id => {
     document.getElementById(id).addEventListener("click", function () {
-      this.dataset.on = this.dataset.on === "true" ? "false" : "true";
-      if (id === "swDiag") saveSettings();
+      const nextOn = this.dataset.on !== "true";
+      this.dataset.on = String(nextOn);
+      if (id === "swDiag") {
+        state.options = Object.assign({}, state.options, { log_level: nextOn ? "diagnostic" : "standard" });
+        const badge = document.getElementById("diagBadge");
+        badge.textContent = nextOn ? "ДИАГНОСТИКА (DEBUG)" : "СТАНДАРТ";
+        badge.className = nextOn ? "badge badge-inv" : "badge";
+        renderLogs(true);
+        saveSettings({ silent: true });
+      }
     });
   });
 
-  window.saveSettings = async () => {
+  window.saveSettings = async (opts = {}) => {
     if (!api()) return;
+    const btn = document.getElementById("btnSaveSettings");
     const payload = {
-      kill_switch: document.getElementById("swKillSwitch").dataset.on === "true",
+      kill_switch: false,
       auto_return: document.getElementById("swAutoReturn").dataset.on === "true",
       autostart: document.getElementById("swAutostart").dataset.on === "true",
       diagnostic: document.getElementById("swDiag").dataset.on === "true",
@@ -1064,10 +1360,29 @@
       mtu: document.getElementById("optMtu").value.trim(),
       failover_threshold: document.getElementById("optThreshold").value.trim(),
     };
-    const res = await api().save_settings(payload);
-    if (res && res.error) showToast(res.error);
-    else showToast("Настройки сохранены");
-    await refreshState();
+    if (btn && !opts.silent) {
+      btn.disabled = true;
+      btn.textContent = "Сохранение…";
+    }
+    try {
+      const res = await api().save_settings(payload);
+      if (res && res.error) {
+        showToast(res.error);
+        return;
+      }
+      if (res && res.options) state.options = res.options;
+      if (res && res.log_dir != null) state.log_dir = res.log_dir;
+      renderSettings();
+      if (currentPage === "settings") renderLogs();
+      if (!opts.silent) showToast("Настройки сохранены");
+    } catch (err) {
+      showToast(String(err || "Ошибка сохранения настроек"));
+    } finally {
+      if (btn && !opts.silent) {
+        btn.disabled = false;
+        btn.textContent = "Сохранить настройки";
+      }
+    }
   };
 
   window.pickLogDir = async () => {
@@ -1084,8 +1399,11 @@
   };
 
   window.clearLog = async () => {
-    if (api()) await api().clear_logs();
-    await refreshState();
+    if (!api()) return;
+    const res = await api().clear_logs();
+    state.logs = [];
+    if (res && res.log_seq != null) state.log_seq = res.log_seq;
+    renderLogs(true);
   };
 
   window.checkUpdates = async () => {
@@ -1116,10 +1434,22 @@
     const btn = document.getElementById("btnPingAll");
     btn.disabled = true;
     btn.textContent = "Пинг…";
-    await api().ping_all();
-    btn.disabled = false;
-    btn.textContent = "Пинг всех";
-    await refreshState();
+    try {
+      const res = await api().ping_all();
+      if (res && res.latencies) {
+        state.vpns.forEach(v => {
+          if (Object.prototype.hasOwnProperty.call(res.latencies, v.id)) {
+            v.rtt = res.latencies[v.id];
+          }
+        });
+        renderVpnList();
+      } else {
+        await refreshState();
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Пинг всех";
+    }
   });
 
   // ── Editor Modal ────────────────────────────────────────────
@@ -1152,10 +1482,39 @@
     document.getElementById("btnPickApp").classList.toggle("hidden", isAll);
     if (!isAll) {
       document.getElementById("edRulesLabel").textContent = editorMode === "except"
-        ? "Исключения — домены и IP/CIDR (по одному в строке):"
-        : "Только указанные домены и IP/CIDR (по одному в строке):";
+        ? "Исключения: домены / IP (пойдут напрямую)"
+        : "Домены / IP / подсети";
     }
   }
+
+  function syncEditorKillSwitch() {
+    document.getElementById("edKsSwitch").dataset.on = String(editorKsEnabled);
+    document.getElementById("edKsAcc").dataset.open = String(editorKsEnabled);
+    document.querySelectorAll(".ed-ks-scope").forEach(b => {
+      b.className = "ed-ks-scope " + (b.dataset.ksScope === editorKsScope ? "o-btn-inv" : "o-btn");
+    });
+    document.getElementById("edKsStrict").dataset.on = String(editorKsStrict);
+    const when = editorKsStrict ? "При обрыве или выключении" : "При обрыве";
+    const what = editorKsScope === "all"
+      ? "блокируется весь интернет (кроме LAN)."
+      : "блокируется только трафик этого VPN (остальные VPN работают штатно).";
+    document.getElementById("edKsSummary").textContent = `${when} ${what}`;
+  }
+
+  document.getElementById("edKsSwitch").addEventListener("click", () => {
+    editorKsEnabled = !editorKsEnabled;
+    syncEditorKillSwitch();
+  });
+  document.querySelectorAll(".ed-ks-scope").forEach(b => {
+    b.addEventListener("click", () => {
+      editorKsScope = b.dataset.ksScope;
+      syncEditorKillSwitch();
+    });
+  });
+  document.getElementById("edKsStrict").addEventListener("click", () => {
+    editorKsStrict = !editorKsStrict;
+    syncEditorKillSwitch();
+  });
 
   document.querySelectorAll(".ed-mode-btn").forEach(b => {
     b.addEventListener("click", () => { editorMode = b.dataset.mode; syncEditorModes(); });
@@ -1178,7 +1537,7 @@
   window.openEditor = id => {
     editingId = id;
     const v = id ? state.vpns.find(x => x.id === id) : null;
-    document.getElementById("editorTitle").textContent = v ? `Редактировать · ${v.name}` : "Добавить VPN";
+    document.getElementById("editorTitle").textContent = v ? `Изменить · ${v.name}` : "Добавить VPN";
     document.getElementById("edName").value = v ? v.name : "";
     document.getElementById("edProto").value = v ? (v.proto === "OBHOD VPS" ? "VPS" : (v.proto || "auto")) : "auto";
     document.getElementById("edConfig").value = v ? (v.raw_config || "") : "";
@@ -1187,12 +1546,16 @@
     document.getElementById("edVpsUser").value = "root";
     document.getElementById("edVpsPass").value = "";
     editorMode = v ? (v.mode || "all") : "all";
+    editorKsEnabled = !!(v && v.kill_switch);
+    editorKsScope = (v && v.kill_switch_scope === "all") ? "all" : "vpn_rules";
+    editorKsStrict = !!(v && v.kill_switch_strict_when_off);
     const allRules = v ? (v.rules || []) : [];
     const domCidrs = allRules.filter(r => !_looksLikeApp(r));
     editorApps = allRules.filter(r => _looksLikeApp(r));
     document.getElementById("edRules").value = domCidrs.join("\n");
     renderEditorApps();
     syncEditorModes();
+    syncEditorKillSwitch();
     syncProtoFields();
     document.getElementById("editorModal").classList.remove("hidden");
   };
@@ -1359,6 +1722,9 @@
       vps_pass: document.getElementById("edVpsPass").value,
       mode: editorMode,
       rules: mergedRules.join("\n"),
+      kill_switch: editorKsEnabled,
+      kill_switch_scope: editorKsScope,
+      kill_switch_strict_when_off: editorKsStrict,
     };
     const res = await api().save_vpn(payload);
     btn.disabled = false;
@@ -1369,18 +1735,46 @@
     await refreshState();
   };
 
-  // Boot & periodic telemetry poll
+  // Boot & resilient periodic telemetry poll
+  async function runLiveTick() {
+    if (tickInFlight || !api()) return;
+    tickInFlight = true;
+    try {
+      const tick = await api().get_live_tick(lastLogSeq);
+      if (tick) {
+        if (tick.telemetry) state.telemetry = tick.telemetry;
+        if (tick.logs != null) state.logs = tick.logs;
+        if (tick.log_seq != null) state.log_seq = tick.log_seq;
+        const prevOv = JSON.stringify(state.overrides || {});
+        if (tick.overrides) state.overrides = tick.overrides;
+        let vpnChanged = prevOv !== JSON.stringify(state.overrides || {});
+        if (tick.latencies) {
+          state.vpns.forEach(v => {
+            if (Object.prototype.hasOwnProperty.call(tick.latencies, v.id) && v.rtt !== tick.latencies[v.id]) {
+              v.rtt = tick.latencies[v.id];
+              vpnChanged = true;
+            }
+          });
+        }
+        renderTelemetry();
+        if (vpnChanged) {
+          renderVpnList();
+          renderHeader();
+        }
+        if (currentPage === "settings") renderLogs();
+      }
+    } catch (_err) {
+      // Keep polling even if a transient bridge call fails
+    } finally {
+      tickInFlight = false;
+      tickTimer = setTimeout(runLiveTick, 2500);
+    }
+  }
+
   window.addEventListener("pywebviewready", async () => {
     await refreshState();
-    setInterval(async () => {
-      if (!api()) return;
-      const tick = await api().get_live_tick();
-      state.telemetry = tick.telemetry;
-      state.logs = tick.logs;
-      state.overrides = tick.overrides;
-      renderTelemetry();
-      if (currentPage === "settings") renderLogs();
-    }, 2500);
+    clearTimeout(tickTimer);
+    tickTimer = setTimeout(runLiveTick, 2500);
   });
   window.addEventListener("resize", drawGraph);
 </script>
