@@ -54,13 +54,15 @@ fun ObhodRootApp(
 
     val telemetryHistory = remember { mutableStateListOf<Int?>() }
 
-    // Background telemetry probe every 2.5s
+    // Reset persistent Keep-Alive telemetry socket whenever VPN state changes
+    LaunchedEffect(serviceStatus) {
+        ObhodMultiCompiler.resetTunnelProbe()
+    }
+
+    // Background telemetry probe every 2.5s (objective 1-RTT Keep-Alive HTTP 204)
     LaunchedEffect(Unit) {
         while (isActive) {
-            val activeVpn = ObhodStore.state.value.vpns.firstOrNull { it.enabled }
-            val probeHost = activeVpn?.host?.takeIf { it.isNotBlank() } ?: "1.1.1.1"
-            val probePort = if (activeVpn != null && activeVpn.port > 0) activeVpn.port else 443
-            val ms = ObhodMultiCompiler.measureTcpPing(probeHost, probePort, timeoutMs = 2000)
+            val ms = ObhodMultiCompiler.measureTunnelLatency(timeoutMs = 2500)
             telemetryHistory.add(ms)
             if (telemetryHistory.size > 40) telemetryHistory.removeAt(0)
             delay(2500L)
@@ -69,8 +71,8 @@ fun ObhodRootApp(
 
     fun applyActiveVpnState(vpns: List<ObhodVpn>, settings: ObhodSettings) {
         scope.launch {
-            val hasEnabled = vpns.any { it.enabled }
-            if (!hasEnabled) {
+            val hasActive = vpns.any { it.enabled || (it.killSwitch && it.killSwitchStrictWhenOff) }
+            if (!hasActive) {
                 onStopVpn()
                 return@launch
             }
@@ -96,8 +98,12 @@ fun ObhodRootApp(
 
     ObhodTheme(mode = appState.settings.theme) {
         if (showSettings) {
+            val ansiRegex = remember { Regex("\u001B\\[[0-9;]*m") }
             val lines = remember(logState.logs) {
-                logState.logs.map { "[${it.entry.level.label}] ${it.entry.message}" }
+                logState.logs.map {
+                    val clean = ansiRegex.replace(it.entry.message, "")
+                    "[${it.entry.level.label}] $clean"
+                }
             }
             ObhodSettingsScreen(
                 settings = appState.settings,
@@ -126,7 +132,7 @@ fun ObhodRootApp(
                     if (isPinging) return@ObhodMainScreen
                     isPinging = true
                     scope.launch {
-                        val results = ObhodMultiCompiler.pingAll(appState.vpns)
+                        val results = ObhodMultiCompiler.pingAll(appState.vpns, context = context)
                         ObhodStore.updatePings(context, results)
                         isPinging = false
                     }
@@ -190,20 +196,31 @@ fun ObhodRootApp(
                                 )
                             }
                         }.onSuccess { parsedList ->
+                            val withKs = parsedList.map {
+                                it.copy(
+                                    killSwitch = payload.killSwitch,
+                                    killSwitchScope = payload.killSwitchScope,
+                                    killSwitchStrictWhenOff = payload.killSwitchStrictWhenOff,
+                                )
+                            }
                             val editTarget = editingVpn
-                            if (editTarget != null && parsedList.size == 1) {
-                                val updated = parsedList.first().copy(
+                            if (editTarget != null && withKs.size == 1) {
+                                val updated = withKs.first().copy(
                                     id = editTarget.id,
                                     enabled = editTarget.enabled,
                                     backupId = editTarget.backupId,
                                     pingMs = editTarget.pingMs,
                                 )
                                 ObhodStore.upsertVpn(context, updated)
-                                if (updated.enabled) {
-                                    applyActiveVpnState(ObhodStore.state.value.vpns, ObhodStore.state.value.settings)
+                                val allNow = ObhodStore.state.value.vpns
+                                if (updated.enabled || (updated.killSwitch && updated.killSwitchStrictWhenOff) || editTarget.killSwitchStrictWhenOff) {
+                                    applyActiveVpnState(allNow, ObhodStore.state.value.settings)
                                 }
                             } else {
-                                ObhodStore.addVpns(context, parsedList)
+                                ObhodStore.addVpns(context, withKs)
+                                if (withKs.any { it.killSwitch && it.killSwitchStrictWhenOff }) {
+                                    applyActiveVpnState(ObhodStore.state.value.vpns, ObhodStore.state.value.settings)
+                                }
                             }
                             editorVisible = false
                             editingVpn = null

@@ -1,5 +1,13 @@
 package io.nekohasekai.sfa.compose.obhod
 
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.keyframes
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -21,7 +29,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -36,7 +43,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -74,10 +84,20 @@ fun ObhodMainScreen(
 ) {
     val c = LocalObhodColors.current
     val activeCount = vpns.count { it.enabled }
+    val strictKsActive = vpns.any { !it.enabled && it.killSwitch && it.killSwitchStrictWhenOff }
     val statusLine =
         when (serviceStatus) {
             Status.Started ->
-                if (activeCount > 0) "Подключено · $activeCount VPN" else "Подключено"
+                when {
+                    activeCount > 0 && activeCount % 10 == 1 && activeCount % 100 != 11 ->
+                        "Подключен · $activeCount VPN"
+                    activeCount > 0 ->
+                        "Подключено · $activeCount VPN"
+                    strictKsActive ->
+                        "Kill Switch активен"
+                    else ->
+                        "Подключено"
+                }
             Status.Starting -> "Подключение…"
             Status.Stopping -> "Отключение…"
             else -> "Все VPN выключены"
@@ -156,7 +176,6 @@ fun ObhodMainScreen(
         TelemetryCard(
             history = telemetryHistory,
             serviceStatus = serviceStatus,
-            onDisconnectAll = onDisconnectAll,
         )
 
         Spacer(Modifier.height(14.dp))
@@ -239,7 +258,6 @@ fun ObhodMainScreen(
 private fun TelemetryCard(
     history: List<Int?>,
     serviceStatus: Status,
-    onDisconnectAll: () -> Unit,
 ) {
     val c = LocalObhodColors.current
     val valid = history.filterNotNull()
@@ -259,6 +277,46 @@ private fun TelemetryCard(
         }
     val tunActive = serviceStatus == Status.Started
 
+    // Smoothly fade heartbeat + glow in/out when VPN turns on/off
+    val activeFactor by animateFloatAsState(
+        targetValue = if (tunActive) 1f else 0f,
+        animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing),
+        label = "telemetryActiveFactor",
+    )
+    val inf = rememberInfiniteTransition(label = "heartbeat")
+    val beatScale by inf.animateFloat(
+        initialValue = 1f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = keyframes {
+                durationMillis = 1500
+                1.0f at 0
+                1.14f at 190
+                0.98f at 350
+                1.08f at 520
+                1.0f at 760
+                1.0f at 1500
+            },
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "beatScale",
+    )
+    val haloProgress by inf.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = keyframes {
+                durationMillis = 1500
+                0f at 0
+                0.65f at 260
+                1f at 720
+                1f at 1500
+            },
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "haloProgress",
+    )
+
     ObhodCard {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -266,13 +324,48 @@ private fun TelemetryCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(if (tunActive) c.accentBg else c.textMuted),
-                )
-                Spacer(Modifier.width(6.dp))
+                Canvas(modifier = Modifier.size(16.dp)) {
+                    val center = Offset(size.width / 2f, size.height / 2f)
+                    val baseR = 3.6.dp.toPx()
+                    val scale = 1f + (beatScale - 1f) * activeFactor
+                    val dotColor = if (activeFactor > 0.05f) {
+                        c.accentBg.copy(alpha = 0.35f + 0.65f * activeFactor)
+                    } else {
+                        c.textMuted.copy(alpha = 0.55f)
+                    }
+
+                    // Soft ambient glow + subtle expanding heartbeat halo
+                    if (activeFactor > 0.01f) {
+                        val glowR = baseR * 2.15f
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(
+                                    c.accentBg.copy(alpha = 0.32f * activeFactor),
+                                    Color.Transparent,
+                                ),
+                                center = center,
+                                radius = glowR,
+                            ),
+                            radius = glowR,
+                            center = center,
+                        )
+                        val haloAlpha = (1f - haloProgress) * 0.34f * activeFactor
+                        if (haloAlpha > 0.005f) {
+                            drawCircle(
+                                color = c.accentBg.copy(alpha = haloAlpha),
+                                radius = baseR * (1f + haloProgress * 0.9f),
+                                center = center,
+                            )
+                        }
+                    }
+
+                    drawCircle(
+                        color = dotColor,
+                        radius = baseR * scale,
+                        center = center,
+                    )
+                }
+                Spacer(Modifier.width(5.dp))
                 Text(
                     text = "ТЕЛЕМЕТРИЯ",
                     color = c.textMuted,
@@ -289,17 +382,12 @@ private fun TelemetryCard(
                     fontFamily = FontFamily.Monospace,
                 )
             }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = if (tunActive) "TUN вкл" else "TUN выкл",
-                    color = if (tunActive) c.text else c.textMuted,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                )
-                if (tunActive) {
-                    ObhodSmallPill("Стоп") { onDisconnectAll() }
-                }
-            }
+            Text(
+                text = if (tunActive) "TUN вкл" else "TUN выкл",
+                color = if (tunActive) c.text else c.textMuted,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+            )
         }
 
         Spacer(Modifier.height(4.dp))
@@ -424,12 +512,30 @@ private fun VpnItemCard(
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
+                    if (vpn.killSwitch) {
+                        val strictLocked = !vpn.enabled && vpn.killSwitchStrictWhenOff
+                        Spacer(Modifier.width(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (strictLocked) c.accentBg else c.chipBg)
+                                .border(1.dp, if (strictLocked) c.accentBg else c.border, RoundedCornerShape(6.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = if (strictLocked) "KS БЛОК" else "KS",
+                                color = if (strictLocked) c.accentFg else c.textMuted,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
                 }
                 Spacer(Modifier.height(4.dp))
-                val pingLabel = vpn.pingMs?.let { "$it мс" } ?: "—"
                 val extra = if (vpn.subscriptionInfo.isNotBlank()) " · ${vpn.subscriptionInfo}" else ""
                 Text(
-                    text = "${vpn.host}:${vpn.port} · $ruleSummary · $pingLabel$extra",
+                    text = "${vpn.host}:${vpn.port} · $ruleSummary$extra",
                     color = c.textMuted,
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
@@ -437,17 +543,41 @@ private fun VpnItemCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Switch(
-                checked = vpn.enabled,
-                onCheckedChange = onToggle,
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = c.accentFg,
-                    checkedTrackColor = c.accentBg,
-                    uncheckedThumbColor = c.textMuted,
-                    uncheckedTrackColor = c.elevated,
-                    uncheckedBorderColor = c.borderStrong,
-                ),
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                val pingLabel = vpn.pingMs?.let { "$it мс" } ?: "—"
+                val underlineColor = if (vpn.enabled) c.borderStrong else c.border
+                Text(
+                    text = pingLabel,
+                    color = if (vpn.enabled) c.text else c.textMuted,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier
+                        .drawBehind {
+                            val y = size.height + 2.dp.toPx()
+                            drawLine(
+                                color = underlineColor,
+                                start = Offset(0f, y),
+                                end = Offset(size.width, y),
+                                strokeWidth = 1.dp.toPx(),
+                            )
+                        }
+                        .padding(bottom = 1.dp),
+                )
+                Switch(
+                    checked = vpn.enabled,
+                    onCheckedChange = onToggle,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = c.accentFg,
+                        checkedTrackColor = c.accentBg,
+                        uncheckedThumbColor = c.textMuted,
+                        uncheckedTrackColor = c.elevated,
+                        uncheckedBorderColor = c.borderStrong,
+                    ),
+                )
+            }
         }
 
         Spacer(Modifier.height(10.dp))
@@ -501,7 +631,7 @@ private fun VpnItemCard(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                ObhodSmallPill("Редактировать") { onEdit() }
+                ObhodSmallPill("Изменить") { onEdit() }
                 ObhodSmallPill("Удалить") { onDelete() }
             }
         }

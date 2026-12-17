@@ -4,6 +4,11 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,6 +29,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -43,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.nekohasekai.sfa.obhod.ObhodVpn
+import io.nekohasekai.sfa.obhod.VpnKillSwitchScope
 import io.nekohasekai.sfa.obhod.VpnRouteMode
 
 data class VpnEditorPayload(
@@ -52,6 +60,9 @@ data class VpnEditorPayload(
     val routeMode: VpnRouteMode,
     val rules: List<String>,
     val appPackages: List<String>,
+    val killSwitch: Boolean = false,
+    val killSwitchScope: VpnKillSwitchScope = VpnKillSwitchScope.VPN_RULES,
+    val killSwitchStrictWhenOff: Boolean = false,
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -73,6 +84,13 @@ fun ObhodVpnEditorDialog(
     var routeMode by remember(initial?.id) { mutableStateOf(initial?.routeMode ?: VpnRouteMode.ALL) }
     var rulesText by remember(initial?.id) { mutableStateOf(initial?.rules?.joinToString("\n") ?: "") }
     var appPackages by remember(initial?.id) { mutableStateOf(initial?.appPackages ?: emptyList()) }
+    var killSwitch by remember(initial?.id) { mutableStateOf(initial?.killSwitch ?: false) }
+    var killSwitchScope by remember(initial?.id) {
+        mutableStateOf(initial?.killSwitchScope ?: VpnKillSwitchScope.VPN_RULES)
+    }
+    var killSwitchStrictWhenOff by remember(initial?.id) {
+        mutableStateOf(initial?.killSwitchStrictWhenOff ?: false)
+    }
     var showAppPicker by remember { mutableStateOf(false) }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -246,7 +264,7 @@ fun ObhodVpnEditorDialog(
                 Spacer(Modifier.height(10.dp))
                 Text(
                     text = if (routeMode == VpnRouteMode.ONLY) {
-                        "Домены / IP / подсети (через запятую или с новой строки)"
+                        "Домены / IP / подсети"
                     } else {
                         "Исключения: домены / IP (пойдут напрямую)"
                     },
@@ -299,7 +317,147 @@ fun ObhodVpnEditorDialog(
 
             Spacer(Modifier.height(16.dp))
 
-            // Footer: Pick app on left (when not ALL), Cancel + Save always on right with clean spacing
+            // Section 3: Per-VPN Kill Switch
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        text = "3. KILL SWITCH ДЛЯ ЭТОГО VPN",
+                        color = c.textMuted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.6.sp,
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = "При обрыве блокирует утечку, не затрагивая другие VPN",
+                        color = c.textMuted,
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp,
+                    )
+                }
+                Switch(
+                    checked = killSwitch,
+                    onCheckedChange = { killSwitch = it },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = c.accentFg,
+                        checkedTrackColor = c.accentBg,
+                        uncheckedThumbColor = c.textMuted,
+                        uncheckedTrackColor = c.elevated,
+                        uncheckedBorderColor = c.borderStrong,
+                    ),
+                )
+            }
+
+            AnimatedVisibility(
+                visible = killSwitch,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically(),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(c.bg)
+                        .border(1.dp, c.border, RoundedCornerShape(10.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "Что блокировать при сбое:",
+                        color = c.textMuted,
+                        fontSize = 11.sp,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(VpnKillSwitchScope.ALL, VpnKillSwitchScope.VPN_RULES).forEach { scope ->
+                            val active = killSwitchScope == scope
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(if (active) c.accentBg else c.elevated)
+                                    .border(1.dp, if (active) c.accentBg else c.border, RoundedCornerShape(9.dp))
+                                    .clickable { killSwitchScope = scope }
+                                    .padding(vertical = 9.dp, horizontal = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = scope.labelRu,
+                                    color = if (active) c.accentFg else c.text,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                text = "Блокировать, пока VPN выкл",
+                                color = c.text,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "Zero-leak: не пускать в сеть даже при ручном выключении",
+                                color = c.textMuted,
+                                fontSize = 10.sp,
+                                lineHeight = 13.sp,
+                            )
+                        }
+                        Switch(
+                            checked = killSwitchStrictWhenOff,
+                            onCheckedChange = { killSwitchStrictWhenOff = it },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = c.accentFg,
+                                checkedTrackColor = c.accentBg,
+                                uncheckedThumbColor = c.textMuted,
+                                uncheckedTrackColor = c.elevated,
+                                uncheckedBorderColor = c.borderStrong,
+                            ),
+                        )
+                    }
+
+                    val whenTxt = if (killSwitchStrictWhenOff) "При обрыве или выключении" else "При обрыве"
+                    val whatTxt = if (killSwitchScope == VpnKillSwitchScope.ALL) {
+                        "блокируется весь интернет (кроме LAN)."
+                    } else {
+                        "блокируется только трафик этого VPN (остальные VPN работают штатно)."
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(c.elevated)
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                    ) {
+                        Text(
+                            text = "$whenTxt $whatTxt",
+                            color = c.textMuted,
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+
+            // Footer: All buttons exact same vertical height (38.dp)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -310,15 +468,23 @@ fun ObhodVpnEditorDialog(
                         text = if (appPackages.isEmpty()) "Приложения" else "Приложения (${appPackages.size})",
                         primary = false,
                         compact = true,
+                        modifier = Modifier.height(38.dp),
                         onClick = { showAppPicker = true },
                     )
                 }
                 Spacer(Modifier.weight(1f))
-                ObhodButton(text = "Отмена", primary = false, compact = true, onClick = onDismiss)
+                ObhodButton(
+                    text = "Отмена",
+                    primary = false,
+                    compact = true,
+                    modifier = Modifier.height(38.dp),
+                    onClick = onDismiss,
+                )
                 ObhodButton(
                     text = "Сохранить",
                     primary = true,
                     compact = true,
+                    modifier = Modifier.height(38.dp),
                     onClick = {
                         val parsedRules =
                             rulesText
@@ -334,6 +500,9 @@ fun ObhodVpnEditorDialog(
                                 routeMode = routeMode,
                                 rules = if (routeMode == VpnRouteMode.ALL) emptyList() else parsedRules,
                                 appPackages = if (routeMode == VpnRouteMode.ALL) emptyList() else appPackages,
+                                killSwitch = killSwitch,
+                                killSwitchScope = killSwitchScope,
+                                killSwitchStrictWhenOff = killSwitchStrictWhenOff,
                             ),
                         )
                     },
@@ -370,7 +539,7 @@ fun ObhodButton(
             .background(if (primary) c.accentBg else c.elevated)
             .border(1.dp, if (primary) c.accentBg else c.border, RoundedCornerShape(9.dp))
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = if (compact) 10.dp else 14.dp, vertical = 9.dp),
+            .padding(horizontal = if (compact) 10.dp else 14.dp, vertical = if (compact) 0.dp else 9.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -380,6 +549,7 @@ fun ObhodButton(
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             softWrap = false,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
