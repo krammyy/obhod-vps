@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TypeGuard
 
 APP_NAME = "OBHOD"
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.0.1"
 DEVELOPER = "krammy"
 BUNDLED_SERVER_FILE = "server.json"
 TUN_NAME = "obh"
@@ -1559,8 +1559,10 @@ def stop_obhod() -> None:
         obhod_awg.stop()
         emit_log("Туннель AmneziaWG выключен", "OK")
         return
+    was_running = plat.find_running_pid() is not None
     plat.stop_singbox()
-    time.sleep(1)
+    if was_running:
+        time.sleep(0.15)
     plat.clear_leftovers()
     plat.restore_privacy_policies()
     emit_log("Туннель выключен · маршруты и политики восстановлены", "OK")
@@ -1822,6 +1824,9 @@ def update_vpn(
     vpn_mode: str | None = None,
     vpn_rules: list[str] | None = None,
     raw_config: str | None = None,
+    kill_switch: bool | None = None,
+    kill_switch_scope: str | None = None,
+    kill_switch_strict_when_off: bool | None = None,
 ) -> dict:
     """Update multi-VPN fields on a stored server record."""
     data = load_servers()
@@ -1844,6 +1849,12 @@ def update_vpn(
         target["vpn_rules"] = cleaned
     if raw_config is not None:
         target["raw_config"] = str(raw_config)
+    if kill_switch is not None:
+        target["kill_switch"] = bool(kill_switch)
+    if kill_switch_scope is not None:
+        target["kill_switch_scope"] = "all" if kill_switch_scope == "all" else "vpn_rules"
+    if kill_switch_strict_when_off is not None:
+        target["kill_switch_strict_when_off"] = bool(kill_switch_strict_when_off)
     save_servers(data)
     return target
 
@@ -1866,7 +1877,14 @@ def build_multi_config(
     by_id = {s.get("id"): s for s in all_servers if s.get("id")}
     overrides = active_overrides or {}
     enabled_vpns = [s for s in all_servers if s.get("enabled") and not native_protocol(s)]
-    if not enabled_vpns:
+    strict_locked_vpns = [
+        s for s in all_servers
+        if not s.get("enabled")
+        and not native_protocol(s)
+        and s.get("kill_switch")
+        and s.get("kill_switch_strict_when_off")
+    ]
+    if not enabled_vpns and not strict_locked_vpns:
         raise ValueError("Нет ни одного включённого sing-box VPN")
 
     options = get_options()
@@ -1937,6 +1955,18 @@ def build_multi_config(
             route_rules.append({"domain_suffix": parsed["domains"], "outbound": tag})
             dns_rules.append({"domain_suffix": parsed["domains"], "server": "doh"})
 
+    # Priority 1b: Per-VPN Kill Switch (strict when off) for disabled ONLY VPNs
+    for v in strict_locked_vpns:
+        if (v.get("kill_switch_scope") or "vpn_rules") == "vpn_rules" and (v.get("vpn_mode") or "all") == "only":
+            parsed = parse_vpn_rules(v.get("vpn_rules") or [])
+            if parsed["cidrs"]:
+                route_rules.append({"ip_cidr": parsed["cidrs"], "action": "reject"})
+                route_exclude = _subtract_cidrs(route_exclude, parsed["cidrs"])
+            if not android and parsed["apps"]:
+                route_rules.append({"process_name": parsed["apps"], "action": "reject"})
+            if parsed["domains"]:
+                route_rules.append({"domain_suffix": parsed["domains"], "action": "reject"})
+
     route_rules.append({"ip_is_private": True, "outbound": "direct"})
 
     # Priority 2: EXCEPT VPNs
@@ -1958,6 +1988,16 @@ def build_multi_config(
             route_final = tag
             dns_final = "doh"
 
+    for v in strict_locked_vpns:
+        if (v.get("kill_switch_scope") or "vpn_rules") == "vpn_rules" and (v.get("vpn_mode") or "all") == "except":
+            parsed = parse_vpn_rules(v.get("vpn_rules") or [])
+            if not android and parsed["apps"]:
+                route_rules.append({"process_name": parsed["apps"], "outbound": "direct"})
+            if parsed["domains"]:
+                route_rules.append({"domain_suffix": parsed["domains"], "outbound": "direct"})
+            if parsed["cidrs"]:
+                route_rules.append({"ip_cidr": parsed["cidrs"], "outbound": "direct"})
+
     # Priority 3: ALL VPNs
     for v in all_vpns:
         tag = vpn_tags.get(str(v.get("id") or ""))
@@ -1965,18 +2005,45 @@ def build_multi_config(
             route_final = tag
             dns_final = "doh"
 
+    reject_all_default = any(
+        (v.get("kill_switch_scope") or "vpn_rules") == "all"
+        or ((v.get("kill_switch_scope") or "vpn_rules") == "vpn_rules" and (v.get("vpn_mode") or "all") != "only")
+        for v in strict_locked_vpns
+    )
+    if reject_all_default and route_final == "direct":
+        route_rules.append({"action": "reject"})
+
     primary_dns_detour = route_final if route_final != "direct" else next(iter(vpn_tags.values()), "direct")
     doh: dict = {
         "type": "https",
         "tag": "doh",
         "server": options["doh_server"],
         "path": "/dns-query",
-        "detour": primary_dns_detour,
     }
+    if primary_dns_detour != "direct":
+        doh["detour"] = primary_dns_detour
     if not _is_ip(options["doh_server"]):
         doh["domain_resolver"] = "dns-local"
 
-    kill_switch = bool(options.get("kill_switch"))
+    # Exclude all configured VPN server literal IPs from TUN auto_route so OS traffic
+    # (and direct TCP ping probes) reach VPN servers over the physical NIC without
+    # hitting local gVisor SYN-ACK.
+    for srv in all_servers:
+        if native_protocol(srv):
+            continue
+        raw_host = str(srv.get("host") or (srv.get("outbound") or {}).get("server") or "").strip()
+        if raw_host and _is_ip(raw_host):
+            try:
+                cidr = f"{raw_host}/{128 if ipaddress.ip_address(raw_host).version == 6 else 32}"
+                if cidr not in route_exclude:
+                    route_exclude.append(cidr)
+            except ValueError:
+                pass
+
+    kill_switch = bool(options.get("kill_switch")) or any(
+        v.get("kill_switch") and (v.get("kill_switch_scope") or "vpn_rules") == "all"
+        for v in (enabled_vpns + strict_locked_vpns)
+    )
     sb_log_level = {"minimal": "error", "standard": "info", "diagnostic": "debug"}.get(
         options.get("log_level", "standard"), "info"
     )
@@ -2021,15 +2088,22 @@ def start_multi_obhod(active_overrides: dict[str, str] | None = None) -> tuple[b
     assert plat is not None
     all_servers = list_servers()
     enabled = [s for s in all_servers if s.get("enabled")]
-    if not enabled:
+    strict_locked = [
+        s for s in all_servers
+        if not s.get("enabled")
+        and not native_protocol(s)
+        and s.get("kill_switch")
+        and s.get("kill_switch_strict_when_off")
+    ]
+    if not enabled and not strict_locked:
         stop_obhod()
         return True, "Все VPN выключены"
 
     sb_enabled = [s for s in enabled if not native_protocol(s)]
     native_enabled = [s for s in enabled if native_protocol(s)]
 
-    # Start sing-box multi-tunnel if any sing-box VPNs are enabled
-    if sb_enabled:
+    # Start sing-box multi-tunnel if any sing-box VPNs are enabled or strict-locked by Kill Switch
+    if sb_enabled or strict_locked:
         try:
             cfg_dict = build_multi_config(all_servers, active_overrides=active_overrides)
             cfg = config_file()
@@ -2042,9 +2116,11 @@ def start_multi_obhod(active_overrides: dict[str, str] | None = None) -> tuple[b
             emit_log(f"Ошибка сборки мульти-конфига: {exc}", "ERROR")
             return False, str(exc)
 
-        plat.stop_singbox()
-        plat.clear_leftovers()
-        time.sleep(0.5)
+        was_running = plat.find_running_pid() is not None
+        if was_running:
+            plat.stop_singbox()
+            plat.clear_leftovers()
+            time.sleep(0.15)
         if not plat.launch_singbox(cfg):
             tail = plat.core_log_tail()
             plat.clear_leftovers()

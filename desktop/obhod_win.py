@@ -30,6 +30,8 @@ FONT = "Segoe UI"
 FONT_MONO = "Consolas"
 PRIVACY_EXTRA = " · WebRTC ограничен"
 _APP_MUTEX_HANDLE = None
+_SHA256_CACHE: dict[str, tuple[int, int, str]] = {}
+_KS_ENABLED_BY_US: bool | None = None
 
 _REG_DWORD = winreg.REG_DWORD if winreg else 4
 _REG_SZ = winreg.REG_SZ if winreg else 1
@@ -63,11 +65,22 @@ def is_frozen() -> bool:
 
 
 def sha256_file(path: Path) -> str:
+    key = str(path)
+    try:
+        st = path.stat()
+        cached = _SHA256_CACHE.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+    except OSError:
+        st = None
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
-    return digest.hexdigest().upper()
+    result = digest.hexdigest().upper()
+    if st is not None:
+        _SHA256_CACHE[key] = (st.st_mtime_ns, st.st_size, result)
+    return result
 
 
 def bundled_singbox() -> Path | None:
@@ -213,12 +226,12 @@ def is_our_process(pid: int) -> bool:
 def terminate_process(pid: int) -> bool:
     if not is_our_process(pid):
         return False
-    run_hidden([system_exe("taskkill.exe"), "/PID", str(pid)], timeout=8)
-    deadline = time.monotonic() + 5
+    run_hidden([system_exe("taskkill.exe"), "/PID", str(pid)], timeout=5)
+    deadline = time.monotonic() + 2.5
     while time.monotonic() < deadline:
         if not pid_alive(pid):
             return True
-        time.sleep(0.2)
+        time.sleep(0.08)
     PROCESS_TERMINATE = 0x0001
     kernel32 = ctypes.windll.kernel32
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -282,10 +295,12 @@ def find_pids_by_name(exe_name: str) -> list[int]:
 
 
 def clear_leftovers() -> None:
+    if not tun_up():
+        return
     for name in (core.TUN_NAME, "obhod-tun"):
         run_hidden([system_exe("netsh.exe"), "interface", "set", "interface", f"name={name}", "admin=disabled"],
-                   timeout=8)
-        run_hidden([system_exe("netsh.exe"), "interface", "delete", "interface", f"name={name}"], timeout=8)
+                   timeout=5)
+        run_hidden([system_exe("netsh.exe"), "interface", "delete", "interface", f"name={name}"], timeout=5)
 
 
 def find_running_pid() -> int | None:
@@ -303,8 +318,44 @@ def find_running_pid() -> int | None:
     return None
 
 
+def _tun_up_iphlpapi() -> bool | None:
+    """Fast (<1ms) Win32 IPv4 address table check via iphlpapi.GetIpAddrTable."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import socket
+        import struct
+
+        target = struct.unpack("<I", socket.inet_aton(core.TUN_ADDR))[0]
+        iphlpapi = ctypes.WinDLL("iphlpapi")
+        iphlpapi.GetIpAddrTable.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.ULONG), wintypes.BOOL]
+        iphlpapi.GetIpAddrTable.restype = wintypes.DWORD
+        size = wintypes.ULONG(0)
+        rc = iphlpapi.GetIpAddrTable(None, ctypes.byref(size), False)
+        if rc != 122 or size.value < 4:  # ERROR_INSUFFICIENT_BUFFER
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        rc = iphlpapi.GetIpAddrTable(buf, ctypes.byref(size), False)
+        if rc != 0:
+            return None
+        raw = buf.raw
+        count = struct.unpack_from("<I", raw, 0)[0]
+        for idx in range(count):
+            offset = 4 + idx * 24
+            if offset + 4 > len(raw):
+                break
+            if struct.unpack_from("<I", raw, offset)[0] == target:
+                return True
+        return False
+    except Exception:
+        return None
+
+
 def tun_up() -> bool:
-    r = run_hidden([system_exe("netsh.exe"), "interface", "ip", "show", "address"])
+    fast = _tun_up_iphlpapi()
+    if fast is not None:
+        return fast
+    r = run_hidden([system_exe("netsh.exe"), "interface", "ip", "show", "address"], timeout=8)
     return core.TUN_ADDR in (r.stdout or "") + (r.stderr or "")
 
 
@@ -313,15 +364,20 @@ def stop_singbox() -> None:
     pid = find_running_pid()
     if pid:
         candidates.add(pid)
-    if candidates:
-        core.emit_log(f"Остановка sing-box · PID {', '.join(map(str, sorted(candidates)))}", "CMD")
+    if not candidates:
+        try:
+            pid_path().unlink(missing_ok=True)
+        except Exception:
+            pass
+        return
+    core.emit_log(f"Остановка sing-box · PID {', '.join(map(str, sorted(candidates)))}", "CMD")
     for candidate in candidates:
         terminate_process(candidate)
-    deadline = time.monotonic() + 6
+    deadline = time.monotonic() + 4.0
     while time.monotonic() < deadline:
         if not [c for c in find_pids_by_name(SINGBOX_EXE) if is_our_process(c)]:
             break
-        time.sleep(0.2)
+        time.sleep(0.08)
     try:
         pid_path().unlink(missing_ok=True)
     except Exception:
@@ -342,14 +398,15 @@ def launch_singbox(cfg: Path) -> bool:
         err.close()
     pid_path().write_text(str(proc.pid), encoding="ascii")
     core.emit_log(f"sing-box запущен · PID {proc.pid}", "INFO")
-    for _ in range(50):
-        time.sleep(0.5)
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        time.sleep(0.12)
         if proc.poll() is not None:
             return False
-        if is_our_process(proc.pid) and tun_up():
+        if tun_up() and is_our_process(proc.pid):
             core.emit_log(f"TUN {core.TUN_NAME} готов · {core.TUN_ADDR}", "OK")
             return True
-    return proc.poll() is None and is_our_process(proc.pid) and tun_up()
+    return proc.poll() is None and tun_up() and is_our_process(proc.pid)
 
 
 # ─── privacy policies ─────────────────────────────────────────
@@ -616,15 +673,21 @@ def kill_switch_active() -> bool:
 
 
 def disable_kill_switch() -> None:
+    global _KS_ENABLED_BY_US
+    if _KS_ENABLED_BY_US is False and not core.get_options().get("kill_switch"):
+        return
     try:
         run_hidden([system_exe("netsh.exe"), "advfirewall", "firewall", "delete", "rule", f"name={_KS_RULE}"], timeout=8)
+        _KS_ENABLED_BY_US = False
     except Exception:
         pass
 
 
 def enable_kill_switch(server_ip: str | None = None) -> None:
+    global _KS_ENABLED_BY_US
     if not is_admin():
         raise RuntimeError("Kill Switch требует прав администратора")
+    _KS_ENABLED_BY_US = None
     disable_kill_switch()
     local_ips = _physical_ipv4_addrs()
     if not local_ips:
@@ -642,6 +705,7 @@ def enable_kill_switch(server_ip: str | None = None) -> None:
     ], timeout=12)
     if res.returncode != 0:
         raise RuntimeError((res.stderr or res.stdout or "Ошибка Windows Firewall").strip()[:300])
+    _KS_ENABLED_BY_US = True
 
 
 def open_folder(path: Path) -> None:

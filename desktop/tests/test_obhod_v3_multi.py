@@ -108,3 +108,68 @@ class OBHODv3MultiTests(unittest.TestCase):
             self.assertIn("name", item)
             self.assertIn("running", item)
             self.assertIn("kind", item)
+
+    def test_failover_measure_server_latency_uses_timeout_ms(self):
+        srv = {
+            "id": "s1",
+            "name": "Primary",
+            "host": "1.1.1.1",
+            "outbound": {"type": "vless", "server": "1.1.1.1", "server_port": 443},
+        }
+        seen = {}
+
+        def fake_tcp_ping(host, port=443, timeout_ms=2000, *, bypass_tun=False):
+            seen["host"] = host
+            seen["port"] = port
+            seen["timeout_ms"] = timeout_ms
+            seen["bypass_tun"] = bypass_tun
+            return 42
+
+        with patch.object(failover.net, "tcp_ping", side_effect=fake_tcp_ping):
+            rtt = failover.measure_server_latency(srv, timeout=1.5)
+        self.assertEqual(rtt, 42)
+        self.assertEqual(seen, {"host": "1.1.1.1", "port": 443, "timeout_ms": 1500, "bypass_tun": True})
+
+    def test_webview_bridge_tick_and_settings_skips_unchanged_autostart(self):
+        import obhod_webview as wv
+
+        with TemporaryDirectory() as tmp:
+            autostart_calls = []
+
+            class DummyPlat:
+                def app_dir(self):
+                    return Path(tmp)
+
+                def protect_file(self, path):
+                    pass
+
+                def set_autostart(self, enabled):
+                    autostart_calls.append(enabled)
+
+            old_plat = core.plat
+            core.set_platform(DummyPlat())
+            try:
+                bridge = wv.ObhodBridge()
+                t1 = bridge.get_live_tick()
+                self.assertIn("log_seq", t1)
+                self.assertIn("logs", t1)
+                self.assertIn("latencies", t1)
+                t2 = bridge.get_live_tick(t1["log_seq"])
+                self.assertNotIn("logs", t2)
+
+                res = bridge.save_settings({
+                    "kill_switch": False,
+                    "auto_return": True,
+                    "autostart": False,
+                    "diagnostic": True,
+                    "auto_update": True,
+                    "log_dir": "",
+                    "doh_server": "1.1.1.1",
+                    "mtu": "1400",
+                    "failover_threshold": "3",
+                })
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["options"]["log_level"], "diagnostic")
+                self.assertEqual(autostart_calls, [])
+            finally:
+                core.set_platform(old_plat)

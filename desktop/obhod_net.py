@@ -9,6 +9,7 @@ import statistics
 import struct
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 
@@ -17,6 +18,14 @@ PROBE_ENDPOINTS: tuple[tuple[str, int], ...] = (
     ('1.1.1.1', 443),
     ('8.8.8.8', 443),
 )
+HTTP_PROBE_ENDPOINTS: tuple[tuple[str, int, str], ...] = (
+    ('1.1.1.1', 80, 'cp.cloudflare.com'),
+    ('1.0.0.1', 80, 'cp.cloudflare.com'),
+)
+
+_PROBE_LOCK = threading.Lock()
+_PROBE_SOCK: socket.socket | None = None
+_PROBE_EP_IDX = 0
 
 
 @dataclass(frozen=True)
@@ -68,13 +77,63 @@ def analyze(samples: list[int | None]) -> NetStats:
     return NetStats(current=current, avg=avg, jitter=jitter, loss=loss, status=status)
 
 
-def tcp_ping(host: str, port: int = 443, timeout_ms: int = 2000) -> int | None:
-    """Measure real TCP handshake RTT in milliseconds (works over all VPNs & direct)."""
+def _win_physical_if_index() -> int | None:
+    """Return Windows interface index of the physical default gateway (ignoring 198.18.x TUN)."""
+    if sys.platform != 'win32':
+        return None
+    try:
+        dll = C.WinDLL('iphlpapi')
+        dll.GetIpForwardTable.argtypes = [C.c_void_p, C.POINTER(W.ULONG), W.BOOL]
+        dll.GetIpForwardTable.restype = W.DWORD
+        size = W.ULONG(0)
+        rc = dll.GetIpForwardTable(None, C.byref(size), False)
+        if rc != 122 or size.value < 4:  # ERROR_INSUFFICIENT_BUFFER
+            return None
+        buf = C.create_string_buffer(size.value)
+        rc = dll.GetIpForwardTable(buf, C.byref(size), False)
+        if rc != 0:
+            return None
+        raw = buf.raw
+        count = struct.unpack_from('<I', raw, 0)[0]
+        best: tuple[int, int] | None = None
+        for idx in range(count):
+            off = 4 + idx * 56
+            if off + 40 > len(raw):
+                break
+            dest, mask, _pol, nexthop, if_index, _t, _p, _a, _as, metric1 = struct.unpack_from('<10I', raw, off)
+            if dest != 0 or mask != 0 or if_index == 0:
+                continue
+            nh_ip = socket.inet_ntoa(struct.pack('<I', nexthop))
+            if nh_ip.startswith(('0.', '127.', '198.18.', '169.254.')):
+                continue
+            if best is None or metric1 < best[0]:
+                best = (metric1, if_index)
+        return best[1] if best is not None else None
+    except Exception:
+        return None
+
+
+def tcp_ping(host: str, port: int = 443, timeout_ms: int = 2000, *, bypass_tun: bool = False) -> int | None:
+    """Measure real TCP handshake RTT in milliseconds (optionally bypassing Windows TUN)."""
     timeout_s = max(0.2, timeout_ms / 1000.0)
-    started = time.perf_counter()
     sock = None
     try:
-        sock = socket.create_connection((host, port), timeout=timeout_s)
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        if not infos:
+            return None
+        af, stype, proto, _canon, sa = infos[0]
+        sock = socket.socket(af, stype, proto)
+        sock.settimeout(timeout_s)
+        if bypass_tun and sys.platform == 'win32' and af == socket.AF_INET:
+            if_idx = _win_physical_if_index()
+            if if_idx:
+                try:
+                    # IP_UNICAST_IF = 31 on Windows (interface index in network byte order)
+                    sock.setsockopt(socket.IPPROTO_IP, 31, struct.pack('!I', if_idx))
+                except OSError:
+                    pass
+        started = time.perf_counter()
+        sock.connect(sa)
         elapsed = (time.perf_counter() - started) * 1000.0
         return max(1, round(elapsed))
     except OSError:
@@ -94,6 +153,109 @@ def probe_tcp(endpoints: tuple[tuple[str, int], ...] = PROBE_ENDPOINTS, timeout_
         if rtt is not None:
             return rtt, host
     return None, endpoints[0][0]
+
+
+def reset_tunnel_probe() -> None:
+    """Close the persistent Keep-Alive telemetry socket (e.g., on VPN state change)."""
+    global _PROBE_SOCK
+    with _PROBE_LOCK:
+        if _PROBE_SOCK is not None:
+            try:
+                _PROBE_SOCK.close()
+            except OSError:
+                pass
+            _PROBE_SOCK = None
+
+
+def _read_http_headers(sock: socket.socket) -> str | None:
+    buf = bytearray()
+    while len(buf) < 4096:
+        chunk = sock.recv(1024)
+        if not chunk:
+            return None
+        buf.extend(chunk)
+        if b"\r\n\r\n" in buf:
+            break
+    text = buf.decode("ascii", "replace")
+    return text if text.startswith("HTTP/") else None
+
+
+def _send_keepalive_head(sock: socket.socket, host_header: str) -> int | None:
+    global _PROBE_SOCK
+    req = f"HEAD /generate_204 HTTP/1.1\r\nHost: {host_header}\r\nConnection: keep-alive\r\n\r\n".encode("ascii")
+    started = time.perf_counter()
+    sock.sendall(req)
+    resp = _read_http_headers(sock)
+    if resp is None:
+        return None
+    ms = max(1, round((time.perf_counter() - started) * 1000.0))
+    if "connection: close" in resp.lower():
+        try:
+            sock.close()
+        except OSError:
+            pass
+        with _PROBE_LOCK:
+            if _PROBE_SOCK is sock:
+                _PROBE_SOCK = None
+    return ms
+
+
+def probe_tunnel_http(timeout_ms: int = 2500) -> tuple[int | None, str]:
+    """Objective 1-RTT end-to-end latency probe over persistent HTTP/1.1 Keep-Alive.
+
+    Avoids both fake local TUN SYN-ACK (10ms) and inflated 3-RTT cold handshakes.
+    """
+    global _PROBE_SOCK, _PROBE_EP_IDX
+    timeout_s = max(0.3, timeout_ms / 1000.0)
+
+    # Fast path: reuse open Keep-Alive socket
+    with _PROBE_LOCK:
+        existing = _PROBE_SOCK
+        ep_idx = _PROBE_EP_IDX
+    if existing is not None:
+        ip, _port, host_hdr = HTTP_PROBE_ENDPOINTS[ep_idx % len(HTTP_PROBE_ENDPOINTS)]
+        try:
+            existing.settimeout(timeout_s)
+            ms = _send_keepalive_head(existing, host_hdr)
+            if ms is not None:
+                return ms, ip
+        except OSError:
+            pass
+        reset_tunnel_probe()
+
+    # Cold connect + 1 warmup HEAD so timed sample is pure 1-RTT
+    for offset in range(len(HTTP_PROBE_ENDPOINTS)):
+        idx = (ep_idx + offset) % len(HTTP_PROBE_ENDPOINTS)
+        ip, port, host_hdr = HTTP_PROBE_ENDPOINTS[idx]
+        sock = None
+        try:
+            sock = socket.create_connection((ip, port), timeout=timeout_s)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.settimeout(timeout_s)
+            warm = _send_keepalive_head(sock, host_hdr)
+            if warm is None:
+                sock.close()
+                continue
+            steady = _send_keepalive_head(sock, host_hdr)
+            if steady is not None:
+                with _PROBE_LOCK:
+                    if _PROBE_SOCK is not None and _PROBE_SOCK is not sock:
+                        try:
+                            _PROBE_SOCK.close()
+                        except OSError:
+                            pass
+                    _PROBE_SOCK = sock
+                    _PROBE_EP_IDX = idx
+                return steady, ip
+            sock.close()
+            return warm, ip
+        except OSError:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    return None, HTTP_PROBE_ENDPOINTS[0][0]
 
 
 def ping(target: str = DEFAULT_TARGET, timeout: int = 2000) -> int | None:

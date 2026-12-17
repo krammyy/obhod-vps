@@ -31,12 +31,13 @@ def server_endpoint(server: dict) -> tuple[str, int] | None:
 
 
 def measure_server_latency(server: dict, timeout: float = 2.0) -> int | None:
-    """Measure TCP connect RTT in ms to the server's endpoint, or None on failure."""
+    """Measure direct TCP connect RTT in ms to the server's endpoint (bypassing TUN)."""
     ep = server_endpoint(server)
     if ep is None:
         return None
     host, port = ep
-    return net.tcp_ping(host, port, timeout=timeout)
+    timeout_ms = max(200, int(round(float(timeout) * 1000)))
+    return net.tcp_ping(host, port, timeout_ms=timeout_ms, bypass_tun=True)
 
 
 def measure_all_servers(
