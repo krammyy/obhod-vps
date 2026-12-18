@@ -45,6 +45,9 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 class BoxService(private val service: Service, private val platformInterface: PlatformInterface) : CommandServerHandler {
+    override fun connectSSHAgent(): Int = -1
+
+    override fun triggerNativeCrash() {}
     companion object {
         private const val PROFILE_UPDATE_INTERVAL = 15L * 60 * 1000 // 15 minutes in milliseconds
         private const val TAG = "BoxService"

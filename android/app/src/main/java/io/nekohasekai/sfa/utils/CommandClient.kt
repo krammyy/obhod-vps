@@ -6,10 +6,12 @@ import io.nekohasekai.libbox.CommandClient
 import io.nekohasekai.libbox.CommandClientHandler
 import io.nekohasekai.libbox.CommandClientOptions
 import io.nekohasekai.libbox.ConnectionEvents
+import io.nekohasekai.libbox.DnsQuery
 import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.LogEntry
 import io.nekohasekai.libbox.LogIterator
 import io.nekohasekai.libbox.OutboundGroup
+import io.nekohasekai.libbox.OutboundGroupItemIterator
 import io.nekohasekai.libbox.OutboundGroupIterator
 import io.nekohasekai.libbox.StatusMessage
 import io.nekohasekai.libbox.StringIterator
@@ -157,6 +159,10 @@ open class CommandClient(
             val logs = messageList.toList()
             getAllHandlers().forEach { it.appendLogs(logs) }
         }
+
+        override fun writeDNSQuery(query: DnsQuery?) {}
+
+        override fun writeOutbounds(message: OutboundGroupItemIterator?) {}
 
         override fun writeStatus(message: StatusMessage) {
             getAllHandlers().forEach { it.updateStatus(message) }

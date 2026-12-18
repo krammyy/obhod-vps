@@ -39,10 +39,56 @@ enum class VpnKillSwitchScope(val wire: String, val labelRu: String) {
     }
 }
 
+data class ObhodSubscription(
+    val url: String,
+    val name: String,
+    val upload: Long = 0L,
+    val download: Long = 0L,
+    val total: Long = 0L,
+    val expire: Long = 0L,
+    val updateIntervalHours: Int = 24,
+    val updatedAt: Long = System.currentTimeMillis() / 1000L,
+    val supportUrl: String = "",
+    val announceUrl: String = "",
+    val webUrl: String = "",
+) {
+    fun toJson(): JSONObject =
+        JSONObject().apply {
+            put("url", url)
+            put("name", name)
+            put("upload", upload)
+            put("download", download)
+            put("total", total)
+            put("expire", expire)
+            put("updateIntervalHours", updateIntervalHours)
+            put("updatedAt", updatedAt)
+            if (supportUrl.isNotBlank()) put("supportUrl", supportUrl)
+            if (announceUrl.isNotBlank()) put("announceUrl", announceUrl)
+            if (webUrl.isNotBlank()) put("webUrl", webUrl)
+        }
+
+    companion object {
+        fun fromJson(obj: JSONObject): ObhodSubscription =
+            ObhodSubscription(
+                url = obj.optString("url", ""),
+                name = obj.optString("name", "").ifBlank { obj.optString("url", "Подписка") },
+                upload = obj.optLong("upload", 0L),
+                download = obj.optLong("download", 0L),
+                total = obj.optLong("total", 0L),
+                expire = obj.optLong("expire", 0L),
+                updateIntervalHours = obj.optInt("updateIntervalHours", 24).coerceIn(1, 720),
+                updatedAt = obj.optLong("updatedAt", 0L),
+                supportUrl = obj.optString("supportUrl", ""),
+                announceUrl = obj.optString("announceUrl", ""),
+                webUrl = obj.optString("webUrl", ""),
+            )
+    }
+}
+
 data class ObhodVpn(
     val id: String = UUID.randomUUID().toString().replace("-", "").take(12),
     val name: String,
-    val protocol: String, // VLESS, HY2, TROJAN, WG, SS, VMESS, TUIC, OBHOD
+    val protocol: String, // VLESS, VLESS XHTTP, HY2, TROJAN, WG, SS, VMESS, TUIC, OBHOD, AUTO
     val host: String,
     val port: Int,
     val rawConfig: String,
@@ -56,6 +102,9 @@ data class ObhodVpn(
     val killSwitch: Boolean = false,
     val killSwitchScope: VpnKillSwitchScope = VpnKillSwitchScope.VPN_RULES,
     val killSwitchStrictWhenOff: Boolean = false,
+    val subUrl: String = "",
+    val groupName: String = "",
+    val isAutoSelect: Boolean = false,
 ) {
     fun toJson(): JSONObject =
         JSONObject().apply {
@@ -75,6 +124,9 @@ data class ObhodVpn(
             put("killSwitch", killSwitch)
             put("killSwitchScope", killSwitchScope.wire)
             put("killSwitchStrictWhenOff", killSwitchStrictWhenOff)
+            if (subUrl.isNotBlank()) put("subUrl", subUrl)
+            if (groupName.isNotBlank()) put("groupName", groupName)
+            if (isAutoSelect) put("isAutoSelect", true)
         }
 
     companion object {
@@ -114,6 +166,9 @@ data class ObhodVpn(
                 killSwitch = obj.optBoolean("killSwitch", false),
                 killSwitchScope = VpnKillSwitchScope.fromWire(obj.optString("killSwitchScope", "vpn_rules")),
                 killSwitchStrictWhenOff = obj.optBoolean("killSwitchStrictWhenOff", false),
+                subUrl = obj.optString("subUrl", ""),
+                groupName = obj.optString("groupName", ""),
+                isAutoSelect = obj.optBoolean("isAutoSelect", false),
             )
         }
     }
@@ -152,8 +207,35 @@ data class ObhodSettings(
     }
 }
 
+data class ObhodCustomGroup(
+    val id: String = "group:" + UUID.randomUUID().toString().replace("-", "").take(10),
+    val name: String,
+    val autoSelect: Boolean = true,
+    val updatedAt: Long = System.currentTimeMillis() / 1000L,
+) {
+    fun toJson(): JSONObject =
+        JSONObject().apply {
+            put("id", id)
+            put("name", name)
+            put("autoSelect", autoSelect)
+            put("updatedAt", updatedAt)
+        }
+
+    companion object {
+        fun fromJson(obj: JSONObject): ObhodCustomGroup =
+            ObhodCustomGroup(
+                id = obj.optString("id", "").ifBlank { "group:" + UUID.randomUUID().toString().replace("-", "").take(10) },
+                name = obj.optString("name", "").ifBlank { "Группа" },
+                autoSelect = obj.optBoolean("autoSelect", true),
+                updatedAt = obj.optLong("updatedAt", 0L),
+            )
+    }
+}
+
 data class ObhodAppState(
     val vpns: List<ObhodVpn> = emptyList(),
+    val subscriptions: List<ObhodSubscription> = emptyList(),
+    val customGroups: List<ObhodCustomGroup> = emptyList(),
     val settings: ObhodSettings = ObhodSettings(),
 )
 

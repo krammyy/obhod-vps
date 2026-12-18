@@ -411,3 +411,97 @@ def run_diagnostics(server: dict | None = None, *, vpn_on: bool = False) -> dict
         'verdict': verdict,
         'summary_lines': lines,
     }
+
+
+def probe_exit_ip(timeout_s: float = 2.5) -> tuple[str | None, str | None]:
+    """Fast lightweight Exit IP + country code lookup via Cloudflare trace."""
+    import urllib.request
+
+    for url in ("http://1.1.1.1/cdn-cgi/trace", "https://1.1.1.1/cdn-cgi/trace"):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "OBHOD/3.1"})
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                body = resp.read(2048).decode("utf-8", "replace")
+            ip_val: str | None = None
+            loc_val: str | None = None
+            for line in body.splitlines():
+                if line.startswith("ip="):
+                    ip_val = line[3:].strip() or None
+                elif line.startswith("loc="):
+                    loc_val = line[4:].strip().upper() or None
+            if ip_val:
+                return ip_val, loc_val
+        except Exception:
+            continue
+    return None, None
+
+
+def get_net_bytes() -> tuple[int, int]:
+    """Return cumulative (rx_bytes, tx_bytes) for active TUN or non-loopback NICs."""
+    if sys.platform == "linux":
+        try:
+            tun_rx = tun_tx = 0
+            all_rx = all_tx = 0
+            with open("/proc/net/dev", encoding="utf-8", errors="ignore") as f:
+                for line in f.readlines()[2:]:
+                    if ":" not in line:
+                        continue
+                    iface, rest = line.split(":", 1)
+                    iface = iface.strip()
+                    parts = rest.split()
+                    if len(parts) < 10 or iface == "lo":
+                        continue
+                    rx, tx = int(parts[0]), int(parts[8])
+                    if iface.startswith("obh") or iface.startswith("tun"):
+                        tun_rx += rx
+                        tun_tx += tx
+                    else:
+                        all_rx += rx
+                        all_tx += tx
+            if tun_rx or tun_tx:
+                return tun_rx, tun_tx
+            return all_rx, all_tx
+        except Exception:
+            return 0, 0
+
+    if sys.platform == "win32":
+        try:
+            dll = C.WinDLL("iphlpapi")
+            dll.GetIfTable.argtypes = [C.c_void_p, C.POINTER(W.ULONG), W.BOOL]
+            dll.GetIfTable.restype = W.DWORD
+            size = W.ULONG(0)
+            rc = dll.GetIfTable(None, C.byref(size), False)
+            if rc != 122 or size.value < 4:
+                return 0, 0
+            buf = C.create_string_buffer(size.value)
+            rc = dll.GetIfTable(buf, C.byref(size), False)
+            if rc != 0:
+                return 0, 0
+            raw = buf.raw
+            count = struct.unpack_from("<I", raw, 0)[0]
+            tun_rx = tun_tx = 0
+            all_rx = all_tx = 0
+            row_size = 860
+            for idx in range(count):
+                off = 4 + idx * row_size
+                if off + row_size > len(raw):
+                    break
+                dw_type = struct.unpack_from("<I", raw, off + 516)[0]
+                if dw_type == 24:  # IF_TYPE_SOFTWARE_LOOPBACK
+                    continue
+                in_oct = struct.unpack_from("<I", raw, off + 552)[0]
+                out_oct = struct.unpack_from("<I", raw, off + 576)[0]
+                descr_len = min(256, struct.unpack_from("<I", raw, off + 600)[0])
+                descr = raw[off + 604 : off + 604 + descr_len].decode("ascii", "ignore").lower()
+                if "wintun" in descr or "sing-tun" in descr or "obh" in descr:
+                    tun_rx += in_oct
+                    tun_tx += out_oct
+                elif dw_type in (6, 71):  # Ethernet / Wi-Fi
+                    all_rx += in_oct
+                    all_tx += out_oct
+            if tun_rx or tun_tx:
+                return tun_rx, tun_tx
+            return all_rx, all_tx
+        except Exception:
+            return 0, 0
+    return 0, 0

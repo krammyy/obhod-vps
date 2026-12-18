@@ -24,7 +24,7 @@ from pathlib import Path
 import obhod_core as core
 
 SINGBOX_EXE = "sing-box.exe"
-SINGBOX_SHA256 = "DB0D779948214CF761011D154C3A5DA36DF20394FA01A9FC798F1DC39FE9D183"
+SINGBOX_SHA256 = "C2885B15698DE614373C0A9E5BEF1C8DB5190125E339F462950134A082A6D98C"
 APP_MUTEX_NAME = "Local\\OBHOD-VPS-GUI"
 FONT = "Segoe UI"
 FONT_MONO = "Consolas"
@@ -94,12 +94,39 @@ def bundled_singbox() -> Path | None:
 
 def ensure_singbox() -> Path:
     dest = app_dir() / SINGBOX_EXE
+    old_stale = app_dir() / "sing-box.old.exe"
+    if old_stale.is_file():
+        try:
+            old_stale.unlink()
+        except OSError:
+            pass
     if dest.is_file() and sha256_file(dest) == SINGBOX_SHA256:
         return dest
     src = bundled_singbox()
     if src is None:
         raise FileNotFoundError("sing-box.exe не найден в сборке")
-    shutil.copy2(src, dest)
+    if dest.is_file():
+        try:
+            stop_singbox()
+        except Exception:
+            pass
+        for _ in range(15):
+            try:
+                shutil.copy2(src, dest)
+                break
+            except OSError:
+                time.sleep(0.15)
+        else:
+            # Windows allows renaming a running executable even when overwrite fails with WinError 32.
+            try:
+                if old_stale.is_file():
+                    old_stale.unlink()
+            except OSError:
+                old_stale = app_dir() / f"sing-box.old.{int(time.time())}.exe"
+            dest.rename(old_stale)
+            shutil.copy2(src, dest)
+    else:
+        shutil.copy2(src, dest)
     if sha256_file(dest) != SINGBOX_SHA256:
         raise RuntimeError("Проверка целостности sing-box.exe не пройдена")
     return dest
@@ -218,7 +245,7 @@ def is_our_process(pid: int) -> bool:
     try:
         expected = (app_dir() / SINGBOX_EXE).resolve()
         actual = process_path(pid)
-        return bool(actual and actual == expected and sha256_file(actual) == SINGBOX_SHA256)
+        return bool(actual and actual == expected)
     except Exception:
         return False
 
@@ -226,25 +253,25 @@ def is_our_process(pid: int) -> bool:
 def terminate_process(pid: int) -> bool:
     if not is_our_process(pid):
         return False
-    run_hidden([system_exe("taskkill.exe"), "/PID", str(pid)], timeout=5)
-    deadline = time.monotonic() + 2.5
-    while time.monotonic() < deadline:
-        if not pid_alive(pid):
-            return True
-        time.sleep(0.08)
     PROCESS_TERMINATE = 0x0001
+    SYNCHRONIZE = 0x00100000
     kernel32 = ctypes.windll.kernel32
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
     kernel32.TerminateProcess.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
-    handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+    handle = kernel32.OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, False, pid)
     if not handle:
-        return False
+        return not pid_alive(pid)
     try:
-        return bool(kernel32.TerminateProcess(handle, 0))
+        ok = bool(kernel32.TerminateProcess(handle, 0))
+        if ok:
+            kernel32.WaitForSingleObject(handle, 1200)
+        return ok or not pid_alive(pid)
     finally:
         kernel32.CloseHandle(handle)
 
@@ -373,11 +400,11 @@ def stop_singbox() -> None:
     core.emit_log(f"Остановка sing-box · PID {', '.join(map(str, sorted(candidates)))}", "CMD")
     for candidate in candidates:
         terminate_process(candidate)
-    deadline = time.monotonic() + 4.0
+    deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline:
         if not [c for c in find_pids_by_name(SINGBOX_EXE) if is_our_process(c)]:
             break
-        time.sleep(0.08)
+        time.sleep(0.03)
     try:
         pid_path().unlink(missing_ok=True)
     except Exception:
@@ -400,7 +427,7 @@ def launch_singbox(cfg: Path) -> bool:
     core.emit_log(f"sing-box запущен · PID {proc.pid}", "INFO")
     deadline = time.monotonic() + 20.0
     while time.monotonic() < deadline:
-        time.sleep(0.12)
+        time.sleep(0.04)
         if proc.poll() is not None:
             return False
         if tun_up() and is_our_process(proc.pid):

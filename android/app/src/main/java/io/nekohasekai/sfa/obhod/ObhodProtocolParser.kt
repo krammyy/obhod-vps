@@ -1,5 +1,11 @@
 package io.nekohasekai.sfa.obhod
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.os.Build
+import android.provider.Settings
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
@@ -7,6 +13,7 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.net.URLDecoder
+import java.security.MessageDigest
 import java.util.Locale
 
 /**
@@ -25,19 +32,38 @@ object ObhodProtocolParser {
         val subscriptionInfo: String = "",
     )
 
+    private const val ZERO_UUID = "00000000-0000-0000-0000-000000000000"
+
+    private fun deviceHwid(context: Context?): String {
+        val aid = context?.let {
+            runCatching { Settings.Secure.getString(it.contentResolver, Settings.Secure.ANDROID_ID) }.getOrNull()
+        }?.trim()
+        if (!aid.isNullOrBlank()) return aid
+        val raw = "${Build.BOARD}|${Build.BRAND}|${Build.MODEL}|${Build.HARDWARE}"
+        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        return digest.take(8).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun isNoticeEntry(entry: ParsedEntry): Boolean {
+        if (entry.port != 1 || (entry.host != "0.0.0.0" && entry.host != "127.0.0.1")) return false
+        val ob = entry.outbounds.firstOrNull() ?: return false
+        return ob.optString("uuid") == ZERO_UUID
+    }
+
     fun parseInput(
         raw: String,
         preferredName: String = "",
         routeMode: VpnRouteMode = VpnRouteMode.ALL,
         rules: List<String> = emptyList(),
         appPackages: List<String> = emptyList(),
+        context: Context? = null,
     ): List<ObhodVpn> {
         val text = raw.trim()
         require(text.isNotEmpty()) { "Вставь ссылку, подписку или конфиг" }
 
         // HTTPS subscription URL
         if ((text.startsWith("https://") || text.startsWith("http://")) && !text.contains("\n")) {
-            return fetchSubscription(text, preferredName, routeMode, rules, appPackages)
+            return fetchSubscription(text, preferredName, routeMode, rules, appPackages, context)
         }
 
         // WireGuard / AmneziaWG INI config
@@ -119,25 +145,93 @@ object ObhodProtocolParser {
         return tagPrefix to tagged
     }
 
-    private fun fetchSubscription(
-        urlStr: String,
-        preferredName: String,
-        routeMode: VpnRouteMode,
-        rules: List<String>,
-        appPackages: List<String>,
-    ): List<ObhodVpn> {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+    data class SubscriptionFetchResult(
+        val subscription: ObhodSubscription,
+        val vpns: List<ObhodVpn>,
+    )
+
+    fun unwrapSubscriptionUrl(raw: String): String {
+        val cleaned = raw.trim().removePrefix("\uFEFF").trim()
+        return when {
+            cleaned.lowercase(Locale.ROOT).startsWith("incy://add/") -> cleaned.substring("incy://add/".length)
+            cleaned.lowercase(Locale.ROOT).startsWith("incy://import/") -> cleaned.substring("incy://import/".length)
+            else -> cleaned
+        }
+    }
+
+    fun isSubscriptionUrl(raw: String): Boolean {
+        val u = unwrapSubscriptionUrl(raw).lowercase(Locale.ROOT)
+        return (u.startsWith("https://") || u.startsWith("http://")) && !u.contains("\n") && !u.contains(" ")
+    }
+
+    private fun parseUserInfoMap(raw: String?): Map<String, Long> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        val out = mutableMapOf<String, Long>()
+        raw.split(";").forEach { part ->
+            val kv = part.trim().split("=", limit = 2)
+            if (kv.size == 2) {
+                kv[1].trim().toLongOrNull()?.let { out[kv[0].trim().lowercase(Locale.ROOT)] = it }
+            }
+        }
+        return out
+    }
+
+    private fun openSubscriptionConnection(urlStr: String, context: Context?, forceUnderlying: Boolean): HttpURLConnection {
+        val url = URL(urlStr)
+        val rawConn =
+            if (forceUnderlying && context != null) {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                @Suppress("DEPRECATION")
+                val underlying: Network? = cm?.allNetworks?.firstOrNull { net ->
+                    val caps = cm.getNetworkCapabilities(net) ?: return@firstOrNull false
+                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                }
+                if (underlying != null) underlying.openConnection(url) else url.openConnection()
+            } else {
+                url.openConnection()
+            }
+        val model = "${Build.MANUFACTURER} ${Build.MODEL}".replace(Regex("[^\\x20-\\x7e]"), "").trim().take(64).ifBlank { "Android" }
+        return (rawConn as HttpURLConnection).apply {
             connectTimeout = 10_000
             readTimeout = 15_000
             instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "OBHOD/3.0.0 (Android)")
+            setRequestProperty("User-Agent", "sing-box/1.14.9 OBHOD/3.1.0 (Android)")
+            setRequestProperty("Accept", "text/plain, application/octet-stream, application/json, */*")
+            setRequestProperty("x-hwid", deviceHwid(context))
+            setRequestProperty("x-device-os", "Android")
+            setRequestProperty("x-ver-os", (Build.VERSION.RELEASE ?: "14").take(32))
+            setRequestProperty("x-device-model", model)
         }
+    }
+
+    fun fetchSubscriptionBundle(
+        rawUrl: String,
+        preferredName: String = "",
+        routeMode: VpnRouteMode = VpnRouteMode.ALL,
+        rules: List<String> = emptyList(),
+        appPackages: List<String> = emptyList(),
+        context: Context? = null,
+    ): SubscriptionFetchResult {
+        val urlStr = unwrapSubscriptionUrl(rawUrl)
+        var conn = openSubscriptionConnection(urlStr, context, forceUnderlying = false)
+        val code =
+            try {
+                conn.responseCode
+            } catch (firstErr: Exception) {
+                runCatching { conn.disconnect() }
+                if (context != null) {
+                    conn = openSubscriptionConnection(urlStr, context, forceUnderlying = true)
+                    conn.responseCode
+                } else {
+                    throw firstErr
+                }
+            }
         try {
-            val code = conn.responseCode
             require(code in 200..299) { "Подписка вернула HTTP $code" }
             val rawBytes = conn.inputStream.use { it.readBytes() }
             require(rawBytes.size <= 2 * 1024 * 1024) { "Ответ подписки слишком большой" }
-            val body = String(rawBytes, Charsets.UTF_8).trim()
+            val body = String(rawBytes, Charsets.UTF_8).trim().removePrefix("\uFEFF").trim()
             val decoded =
                 if (extractUriLines(body).isNotEmpty()) {
                     body
@@ -145,34 +239,86 @@ object ObhodProtocolParser {
                     decodeBase64Flexible(body)
                 }
             val subTitle = decodeProfileTitle(conn.getHeaderField("Profile-Title"))
-            val userInfo = formatUserInfo(conn.getHeaderField("Subscription-Userinfo"))
+            val rawUserInfo = conn.getHeaderField("Subscription-Userinfo")
+            val userInfoMap = parseUserInfoMap(rawUserInfo)
+            val userInfo = formatUserInfo(rawUserInfo)
+            val intervalHours = conn.getHeaderField("Profile-Update-Interval")?.trim()?.toIntOrNull()?.coerceIn(1, 720) ?: 24
+            val supportUrl = conn.getHeaderField("Support-Url")?.trim()?.takeIf { it.startsWith("https://") } ?: ""
+            val announceUrl = conn.getHeaderField("Announce-Url")?.trim()?.takeIf { it.startsWith("https://") } ?: ""
+            val webUrl = conn.getHeaderField("Profile-Web-Page-Url")?.trim()?.takeIf { it.startsWith("https://") } ?: ""
+
             val lines = extractUriLines(decoded)
             require(lines.isNotEmpty()) { "В подписке не найдено ни одного сервера" }
-            return lines.mapIndexed { idx, line ->
-                val parsed = parseSingleUri(line)
+            val result = mutableListOf<ObhodVpn>()
+            val notices = mutableListOf<String>()
+            var firstError: String? = null
+            val groupTitle = preferredName.trim().ifBlank { subTitle }.ifBlank {
+                runCatching { URI(urlStr).host ?: "Подписка" }.getOrDefault("Подписка")
+            }
+            lines.forEachIndexed { idx, line ->
+                val parsed = runCatching { parseSingleUri(line) }.getOrElse { err ->
+                    if (firstError == null) firstError = err.message
+                    return@forEachIndexed
+                }
+                if (isNoticeEntry(parsed)) {
+                    notices.add(parsed.name)
+                    return@forEachIndexed
+                }
                 val finalName =
                     when {
-                        preferredName.isNotBlank() && lines.size == 1 -> preferredName.trim()
-                        preferredName.isNotBlank() -> "${preferredName.trim()} · ${parsed.name}"
                         subTitle.isNotBlank() && parsed.name == parsed.host -> "$subTitle #${idx + 1}"
                         else -> parsed.name
                     }
-                ObhodVpn(
-                    name = finalName.take(48),
-                    protocol = parsed.protocol,
-                    host = parsed.host,
-                    port = parsed.port,
-                    rawConfig = line,
-                    routeMode = routeMode,
-                    rules = rules,
-                    appPackages = appPackages,
-                    subscriptionInfo = userInfo,
+                result.add(
+                    ObhodVpn(
+                        name = finalName.take(48),
+                        protocol = parsed.protocol,
+                        host = parsed.host,
+                        port = parsed.port,
+                        rawConfig = line,
+                        routeMode = routeMode,
+                        rules = rules,
+                        appPackages = appPackages,
+                        subscriptionInfo = userInfo,
+                        subUrl = urlStr,
+                        groupName = groupTitle,
+                    ),
                 )
             }
+            if (result.isEmpty()) {
+                if (notices.isNotEmpty()) {
+                    throw IllegalArgumentException("Подписка вернула уведомление: ${notices.joinToString(" ").take(280)}")
+                }
+                throw IllegalArgumentException(firstError ?: "Подписка не содержит поддерживаемых серверов")
+            }
+            val sub = ObhodSubscription(
+                url = urlStr,
+                name = groupTitle.take(64),
+                upload = userInfoMap["upload"] ?: 0L,
+                download = userInfoMap["download"] ?: 0L,
+                total = userInfoMap["total"] ?: 0L,
+                expire = userInfoMap["expire"] ?: 0L,
+                updateIntervalHours = intervalHours,
+                updatedAt = System.currentTimeMillis() / 1000L,
+                supportUrl = supportUrl,
+                announceUrl = announceUrl,
+                webUrl = webUrl,
+            )
+            return SubscriptionFetchResult(subscription = sub, vpns = result)
         } finally {
             conn.disconnect()
         }
     }
+
+    private fun fetchSubscription(
+        urlStr: String,
+        preferredName: String,
+        routeMode: VpnRouteMode,
+        rules: List<String>,
+        appPackages: List<String>,
+        context: Context? = null,
+    ): List<ObhodVpn> =
+        fetchSubscriptionBundle(urlStr, preferredName, routeMode, rules, appPackages, context).vpns
 
     private fun extractUriLines(text: String): List<String> =
         text.lines()
@@ -272,12 +418,19 @@ object ObhodProtocolParser {
         val q = parseQuery(uri.rawQuery)
         val name = decodeUrl(uri.rawFragment ?: "").ifBlank { "$host:$port" }
 
+        val trType = (q["type"] ?: "tcp").lowercase(Locale.ROOT).let { if (it == "splithttp") "xhttp" else it }
         val out = JSONObject().apply {
             put("type", "vless")
             put("server", host)
             put("server_port", port)
             put("uuid", uuid)
-            q["flow"]?.takeIf { it.isNotBlank() }?.let { put("flow", it) }
+            val enc = q["encryption"]?.trim() ?: ""
+            if (enc.isNotEmpty() && enc != "none") {
+                put("encryption", enc)
+            }
+            if (trType in setOf("tcp", "raw", "", "none")) {
+                q["flow"]?.takeIf { it.isNotBlank() }?.let { put("flow", it) }
+            }
             put("packet_encoding", q["packetEncoding"]?.ifBlank { "xudp" } ?: "xudp")
         }
 
@@ -307,6 +460,9 @@ object ObhodProtocolParser {
                             put("enabled", true)
                             put("public_key", q["pbk"] ?: "")
                             put("short_id", q["sid"] ?: "")
+                            if (trType in setOf("tcp", "raw", "", "none")) {
+                                put("key_share", "classical")
+                            }
                         },
                     )
                 }
@@ -314,9 +470,18 @@ object ObhodProtocolParser {
             out.put("tls", tls)
         }
 
-        applyTransport(out, q["type"] ?: "tcp", q["path"] ?: "/", q["host"] ?: "", q["serviceName"] ?: "")
+        applyTransport(
+            out = out,
+            type = trType,
+            path = q["path"] ?: "/",
+            host = q["host"] ?: "",
+            serviceName = q["serviceName"] ?: "",
+            mode = q["mode"] ?: "auto",
+            extra = q["extra"] ?: "",
+        )
 
-        return ParsedEntry(name = name, protocol = "VLESS", host = host, port = port, rawConfig = uriStr, outbounds = listOf(out))
+        val protoLabel = if (trType == "xhttp") "VLESS XHTTP" else "VLESS"
+        return ParsedEntry(name = name, protocol = protoLabel, host = host, port = port, rawConfig = uriStr, outbounds = listOf(out))
     }
 
     private fun parseTrojan(uriStr: String): ParsedEntry {
@@ -564,8 +729,17 @@ object ObhodProtocolParser {
         )
     }
 
-    private fun applyTransport(out: JSONObject, type: String, path: String, host: String, serviceName: String) {
-        when (type.lowercase(Locale.ROOT)) {
+    private fun applyTransport(
+        out: JSONObject,
+        type: String,
+        path: String,
+        host: String,
+        serviceName: String,
+        mode: String = "auto",
+        extra: String = "",
+    ) {
+        when (val t = type.lowercase(Locale.ROOT).let { if (it == "splithttp") "xhttp" else it }) {
+            "", "tcp", "raw", "none" -> Unit
             "ws" -> {
                 val tr = JSONObject().apply {
                     put("type", "ws")
@@ -591,6 +765,44 @@ object ObhodProtocolParser {
                 }
                 out.put("transport", tr)
             }
+            "xhttp" -> {
+                val tr = JSONObject().apply {
+                    put("type", "xhttp")
+                    val m = mode.trim().lowercase(Locale.ROOT)
+                    put("mode", if (m in setOf("auto", "packet-up", "stream-up", "stream-one")) m else "auto")
+                    val p = path.trim().ifBlank { "/" }
+                    put("path", if (p.startsWith("/")) p else "/$p")
+                    if (host.isNotBlank()) put("host", host.trim())
+                    if (extra.isNotBlank()) {
+                        runCatching { JSONObject(extra.trim()) }.getOrNull()?.let { ex ->
+                            ex.optString("xPaddingBytes").takeIf { it.isNotBlank() }?.let { put("x_padding_bytes", it) }
+                            if (ex.optBoolean("noGRPCHeader", false)) put("no_grpc_header", true)
+                            ex.optString("scMaxEachPostBytes").takeIf { it.isNotBlank() }?.let { put("sc_max_each_post_bytes", it) }
+                            ex.optString("scMinPostsIntervalMs").takeIf { it.isNotBlank() }?.let { put("sc_min_posts_interval_ms", it) }
+                            ex.optJSONObject("headers")?.takeIf { it.length() > 0 }?.let { put("headers", it) }
+                            ex.optJSONObject("xmux")?.let { rawXmux ->
+                                val xmux = JSONObject()
+                                val pairs = listOf(
+                                    "maxConnections" to "max_connections",
+                                    "maxConcurrency" to "max_concurrency",
+                                    "cMaxReuseTimes" to "c_max_reuse_times",
+                                    "hMaxRequestTimes" to "h_max_request_times",
+                                    "hMaxReusableSecs" to "h_max_reusable_secs",
+                                )
+                                for ((src, dst) in pairs) {
+                                    val v = rawXmux.opt(src)?.toString()?.trim() ?: ""
+                                    if (v.isNotEmpty() && v != "0" && v != "null") xmux.put(dst, v)
+                                }
+                                val keepAlive = rawXmux.optInt("hKeepAlivePeriod", 0)
+                                if (keepAlive > 0) xmux.put("h_keep_alive_period", keepAlive)
+                                if (xmux.length() > 0) put("xmux", xmux)
+                            }
+                        }
+                    }
+                }
+                out.put("transport", tr)
+            }
+            else -> throw IllegalArgumentException("Транспорт '$t' не поддерживается ядром")
         }
     }
 

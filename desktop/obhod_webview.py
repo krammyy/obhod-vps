@@ -41,12 +41,101 @@ class ObhodBridge:
         self._tunnel_lock = threading.Lock()
         self._log_seq = 0
         self._fullscreen = False
+        self._exit_ip: str | None = None
+        self._exit_loc: str | None = None
+        self._exit_dirty = True
+        self._exit_probing = False
+        self._session_started_at: float | None = None
+        self._session_rx = 0
+        self._session_tx = 0
+        self._last_net_raw: tuple[int, int] | None = None
         core.set_log_sink(self._on_log)
         core.emit_log(f"OBHOD v{core.APP_VERSION} запущен", "INFO")
 
+    def _trigger_exit_ip_refresh(self, delay: float = 0.0) -> None:
+        with self._lock:
+            self._exit_dirty = True
+            if self._exit_probing:
+                return
+            self._exit_probing = True
+
+        def _worker() -> None:
+            try:
+                if delay > 0:
+                    time.sleep(delay)
+                ip_val, loc_val = net.probe_exit_ip(timeout_s=2.5)
+                with self._lock:
+                    if ip_val:
+                        self._exit_ip = ip_val
+                        self._exit_loc = loc_val
+                    self._exit_dirty = False
+            finally:
+                with self._lock:
+                    self._exit_probing = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _sync_session_state(self, any_enabled: bool) -> None:
+        now = time.time()
+        rx_now, tx_now = net.get_net_bytes()
+        with self._lock:
+            if any_enabled:
+                if self._session_started_at is None:
+                    self._session_started_at = now
+                    self._session_rx = 0
+                    self._session_tx = 0
+                    self._last_net_raw = (rx_now, tx_now)
+            else:
+                self._session_started_at = None
+                self._session_rx = 0
+                self._session_tx = 0
+                self._last_net_raw = None
+
+    def _update_session_traffic(self) -> None:
+        with self._lock:
+            active = self._session_started_at is not None
+        if not active:
+            return
+        rx_now, tx_now = net.get_net_bytes()
+        with self._lock:
+            if self._session_started_at is None:
+                return
+            if self._last_net_raw is not None:
+                prev_rx, prev_tx = self._last_net_raw
+                drx = rx_now - prev_rx if rx_now >= prev_rx else 0
+                dtx = tx_now - prev_tx if tx_now >= prev_tx else 0
+                # Guard against interface switch jumps (>500 MB in 2.5s)
+                if drx < 500 * 1024 * 1024:
+                    self._session_rx += drx
+                if dtx < 500 * 1024 * 1024:
+                    self._session_tx += dtx
+            self._last_net_raw = (rx_now, tx_now)
+
     def attach(self, window) -> None:
         self._window = window
+        self._sync_session_state(any(s.get("enabled") for s in core.list_servers()))
+        self._trigger_exit_ip_refresh(delay=0.2)
         threading.Thread(target=self._telemetry_loop, daemon=True).start()
+        threading.Thread(target=self._auto_refresh_subscriptions, daemon=True).start()
+
+    def _auto_refresh_subscriptions(self) -> None:
+        time.sleep(3.0)
+        if self._stop_evt.is_set():
+            return
+        now = int(time.time())
+        for sub in core.get_subscriptions():
+            if self._stop_evt.is_set():
+                return
+            url = str(sub.get("url") or "")
+            if not url.startswith("https://"):
+                continue
+            hours = max(1, int(sub.get("auto_update_hours") or 24))
+            updated = int(sub.get("updated_at") or 0)
+            if now - updated >= hours * 3600:
+                try:
+                    self.refresh_subscription(url)
+                except Exception:
+                    pass
 
     def shutdown(self) -> None:
         self._stop_evt.set()
@@ -69,6 +158,10 @@ class ObhodBridge:
                     rtt, host = None, "1.1.1.1"
                 with self._lock:
                     self._history.append(rtt)
+                    need_exit = self._exit_dirty or self._exit_ip is None
+                self._update_session_traffic()
+                if need_exit:
+                    self._trigger_exit_ip_refresh()
                 opts = core.get_options()
                 if opts.get("log_level") == "diagnostic":
                     core.emit_log(f"TCP {host}:443 RTT={'—' if rtt is None else str(rtt) + ' мс'}", "NET")
@@ -111,6 +204,11 @@ class ObhodBridge:
     def _telemetry_snapshot(self) -> dict:
         with self._lock:
             hist = list(self._history)
+            exit_ip = self._exit_ip
+            exit_loc = self._exit_loc
+            started = self._session_started_at
+            rx = self._session_rx
+            tx = self._session_tx
         st = net.analyze(hist)
         return {
             "history": hist,
@@ -119,6 +217,11 @@ class ObhodBridge:
             "jitter": st.jitter,
             "loss": st.loss,
             "status": st.status,
+            "exit_ip": exit_ip or "",
+            "exit_loc": exit_loc or "",
+            "session_started_at": started,
+            "rx_bytes": rx,
+            "tx_bytes": tx,
         }
 
     def get_live_tick(self, last_log_seq: int = -1) -> dict:
@@ -164,6 +267,9 @@ class ObhodBridge:
                 "kill_switch": bool(s.get("kill_switch", False)),
                 "kill_switch_scope": s.get("kill_switch_scope") or "vpn_rules",
                 "kill_switch_strict_when_off": bool(s.get("kill_switch_strict_when_off", False)),
+                "sub_url": str((s.get("profile_options") or {}).get("subscription_url") or s.get("auto_select_group") or ""),
+                "group": str((s.get("profile_options") or {}).get("group") or ""),
+                "is_auto": bool(core.is_auto_select(s)),
             })
         with self._lock:
             logs = list(self._logs)
@@ -172,6 +278,8 @@ class ObhodBridge:
             "version": core.APP_VERSION,
             "frameless": False,
             "vpns": vpns,
+            "subscriptions": core.get_subscriptions(),
+            "custom_groups": core.get_custom_groups(),
             "options": opts,
             "log_dir": log_dir,
             "telemetry": self._telemetry_snapshot(),
@@ -226,6 +334,9 @@ class ObhodBridge:
                 if not ok:
                     core.update_vpn(vpn_id, enabled=not bool(enabled))
                     return {"ok": False, "error": msg, "enabled": not bool(enabled)}
+                any_on = any(s.get("enabled") for s in core.list_servers())
+                self._sync_session_state(any_on)
+                self._trigger_exit_ip_refresh(delay=0.4)
                 return {
                     "ok": True,
                     "message": msg,
@@ -353,26 +464,54 @@ class ObhodBridge:
                 else:
                     resolved = profiles.unwrap_profile_link(raw_cfg)
                     if resolved.lower().startswith("https://"):
-                        fetched, meta = profiles.fetch_subscription(resolved)
-                        core.save_subscription(resolved, meta=meta)
-                        for p in fetched:
-                            added.append(core.add_server(p))
+                        count, entry = core.refresh_subscription(
+                            resolved,
+                            default_mode=mode,
+                            default_rules=rules_list,
+                            default_ks=ks_enabled,
+                            default_ks_scope=ks_scope,
+                            default_ks_strict=ks_strict,
+                            enable_auto_if_none=True,
+                        )
+                        if any(s.get("enabled") for s in core.list_servers()):
+                            def _bg_start_sub() -> None:
+                                with self._tunnel_lock:
+                                    core.start_multi_obhod(active_overrides=self._failover.overrides())
+                                    net.reset_tunnel_probe()
+                                self._sync_session_state(True)
+                                self._trigger_exit_ip_refresh(delay=0.5)
+                            threading.Thread(target=_bg_start_sub, daemon=True).start()
+                        core.emit_log(f"Подписка «{entry.get('name', resolved)}»: загружено {count} серверов", "OK")
+                        return {"ok": True, "count": count, "subscription": entry}
                     else:
                         for p in profiles.parse_profiles(resolved):
                             p["raw_config"] = raw_cfg
                             added.append(core.add_server(p))
 
+            had_any_enabled = any(s.get("enabled") for s in core.list_servers())
+            should_auto_start = False
             for idx, rec in enumerate(added):
+                enable_this = idx == 0 and not had_any_enabled
+                if enable_this:
+                    should_auto_start = True
                 core.update_vpn(
                     rec["id"],
                     name=(name if name and len(added) == 1 else rec["name"]),
                     vpn_mode=mode,
                     vpn_rules=rules_list,
-                    enabled=(idx == 0 and not any(s.get("enabled") for s in core.list_servers())),
+                    enabled=enable_this,
                     kill_switch=ks_enabled,
                     kill_switch_scope=ks_scope,
                     kill_switch_strict_when_off=ks_strict,
                 )
+            if should_auto_start:
+                def _bg_start_new() -> None:
+                    with self._tunnel_lock:
+                        core.start_multi_obhod(active_overrides=self._failover.overrides())
+                        net.reset_tunnel_probe()
+                    self._sync_session_state(True)
+                    self._trigger_exit_ip_refresh(delay=0.5)
+                threading.Thread(target=_bg_start_new, daemon=True).start()
             return {"ok": True, "count": len(added)}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -472,6 +611,90 @@ class ObhodBridge:
             self._latencies.update(res)
         core.emit_log(f"Пинг обновлён для {len(res)} профилей", "INFO")
         return {"ok": True, "latencies": res}
+
+    def ping_group(self, url: str) -> dict:
+        members = [
+            s for s in core.list_servers()
+            if (s.get("profile_options") or {}).get("subscription_url") == url
+            or s.get("auto_select_group") == url
+        ]
+        res = failover.measure_all_servers(members)
+        with self._lock:
+            self._latencies.update(res)
+        core.emit_log(f"Пинг группы обновлён ({len(res)} профилей)", "INFO")
+        return {"ok": True, "latencies": res}
+
+    def refresh_subscription(self, url: str) -> dict:
+        try:
+            count, entry = core.refresh_subscription(url)
+            any_on = any(
+                s.get("enabled") for s in core.list_servers()
+                if (s.get("profile_options") or {}).get("subscription_url") == url
+                or s.get("auto_select_group") == url
+            )
+            if any_on:
+                with self._tunnel_lock:
+                    core.start_multi_obhod(active_overrides=self._failover.overrides())
+                    net.reset_tunnel_probe()
+            core.emit_log(f"Подписка «{entry.get('name', url)}» обновлена ({count} серверов)", "OK")
+            return {"ok": True, "count": count, "subscription": entry}
+        except Exception as exc:
+            core.emit_log(f"Ошибка обновления подписки: {exc}", "ERR")
+            return {"ok": False, "error": str(exc)}
+
+    def delete_subscription(self, url: str) -> dict:
+        with self._tunnel_lock:
+            try:
+                was_on = any(
+                    s.get("enabled") for s in core.list_servers()
+                    if (s.get("profile_options") or {}).get("subscription_url") == url
+                    or s.get("auto_select_group") == url
+                )
+                core.remove_subscription(url, delete_servers=True)
+                if was_on:
+                    core.start_multi_obhod(active_overrides=self._failover.overrides())
+                    net.reset_tunnel_probe()
+                    self._sync_session_state(any(s.get("enabled") for s in core.list_servers()))
+                    self._trigger_exit_ip_refresh(delay=0.4)
+                core.emit_log("Подписка удалена", "INFO")
+                return {"ok": True}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+    def save_custom_group(self, payload: dict) -> dict:
+        with self._tunnel_lock:
+            try:
+                gid = payload.get("id")
+                name = str(payload.get("name") or "").strip()
+                auto_select = bool(payload.get("auto_select", True))
+                member_ids = [str(x) for x in (payload.get("member_ids") or []) if x]
+                entry = core.save_custom_group(gid, name, auto_select=auto_select, member_ids=member_ids)
+                if any(s.get("enabled") for s in core.list_servers()):
+                    core.start_multi_obhod(active_overrides=self._failover.overrides())
+                    net.reset_tunnel_probe()
+                core.emit_log(f"Группа «{entry['name']}» сохранена", "OK")
+                return {"ok": True, "group": entry}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+    def delete_custom_group(self, group_id: str, delete_members: bool = False) -> dict:
+        with self._tunnel_lock:
+            try:
+                was_on = any(
+                    s.get("enabled") for s in core.list_servers()
+                    if (s.get("profile_options") or {}).get("subscription_url") == group_id
+                    or s.get("auto_select_group") == group_id
+                )
+                core.delete_custom_group(group_id, delete_members=bool(delete_members))
+                if was_on:
+                    core.start_multi_obhod(active_overrides=self._failover.overrides())
+                    net.reset_tunnel_probe()
+                    self._sync_session_state(any(s.get("enabled") for s in core.list_servers()))
+                    self._trigger_exit_ip_refresh(delay=0.4)
+                core.emit_log("Группа удалена", "INFO")
+                return {"ok": True}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
 
     def check_updates(self) -> dict:
         return updater.check_for_update()

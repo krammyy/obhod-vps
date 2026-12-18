@@ -12,8 +12,8 @@ import obhod_net as net
 
 
 def server_endpoint(server: dict) -> tuple[str, int] | None:
-    """Return (host, port) for TCP latency probing, or None for native profiles without host."""
-    if not isinstance(server, dict) or core.native_protocol(server):
+    """Return (host, port) for TCP latency probing, or None for native/auto-select profiles."""
+    if not isinstance(server, dict) or core.native_protocol(server) or core.is_auto_select(server):
         return None
     if "outbound" in server:
         ob = server["outbound"]
@@ -61,6 +61,18 @@ def measure_all_servers(
                 results[sid] = fut.result()
             except Exception:
                 results[sid] = None
+    # Populate auto-select virtual nodes with the best (lowest) live RTT from their group
+    for srv in servers:
+        if core.is_auto_select(srv):
+            sub_url = str(srv.get("auto_select_group") or "")
+            member_rtts = [
+                results[str(m.get("id") or "")]
+                for m in servers
+                if not core.is_auto_select(m)
+                and (m.get("profile_options") or {}).get("subscription_url") == sub_url
+                and results.get(str(m.get("id") or "")) is not None
+            ]
+            results[str(srv.get("id") or "")] = min(member_rtts) if member_rtts else None
     return results
 
 

@@ -7,12 +7,17 @@ import android.os.Process
 import android.system.OsConstants
 import android.util.Log
 import androidx.annotation.RequiresApi
+import io.nekohasekai.libbox.BridgeOptions
+import io.nekohasekai.libbox.BridgeSession
 import io.nekohasekai.libbox.ConnectionOwner
 import io.nekohasekai.libbox.InterfaceUpdateListener
 import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.LocalDNSTransport
+import io.nekohasekai.libbox.NeighborUpdateListener
 import io.nekohasekai.libbox.NetworkInterfaceIterator
 import io.nekohasekai.libbox.PlatformInterface
+import io.nekohasekai.libbox.PlatformUser
+import io.nekohasekai.libbox.ShellSession
 import io.nekohasekai.libbox.StringIterator
 import io.nekohasekai.libbox.TunOptions
 import io.nekohasekai.libbox.WIFIState
@@ -36,9 +41,6 @@ interface PlatformInterfaceWrapper : PlatformInterface {
         error("invalid argument")
     }
 
-    override fun useProcFS(): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
-
-    @RequiresApi(Build.VERSION_CODES.Q)
     override fun findConnectionOwner(
         ipProtocol: Int,
         sourceAddress: String,
@@ -46,24 +48,39 @@ interface PlatformInterfaceWrapper : PlatformInterface {
         destinationAddress: String,
         destinationPort: Int,
     ): ConnectionOwner {
-        try {
-            val uid =
+        val uid = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 Application.connectivity.getConnectionOwnerUid(
                     ipProtocol,
                     InetSocketAddress(sourceAddress, sourcePort),
                     InetSocketAddress(destinationAddress, destinationPort),
                 )
-            if (uid == Process.INVALID_UID) error("android: connection owner not found")
-            val packages = Application.packageManager.getPackagesForUid(uid)
-            val owner = ConnectionOwner()
-            owner.userId = uid
-            owner.userName = packages?.firstOrNull() ?: ""
-            owner.setAndroidPackageNames(StringArray(packages?.toList()?.iterator() ?: emptyList<String>().iterator()))
-            return owner
+            } else {
+                Libbox.findConnectionOwner(
+                    ipProtocol,
+                    sourceAddress,
+                    sourcePort,
+                    destinationAddress,
+                    destinationPort,
+                ).userId
+            }
         } catch (e: Exception) {
-            Log.e("PlatformInterface", "getConnectionOwnerUid", e)
-            e.printStackTrace(System.err)
-            throw e
+            Log.w("PlatformInterface", "getConnectionOwnerUid failed: ${e.message}")
+            Process.INVALID_UID
+        }
+        if (uid == Process.INVALID_UID) {
+            return ConnectionOwner().apply { userId = Process.INVALID_UID }
+        }
+        val packages = try {
+            Application.packageManager.getPackagesForUid(uid)?.toList() ?: emptyList()
+        } catch (e: Exception) {
+            Log.w("PlatformInterface", "getPackagesForUid failed: ${e.message}")
+            emptyList()
+        }
+        return ConnectionOwner().apply {
+            userId = uid
+            userName = packages.firstOrNull() ?: ""
+            setAndroidPackageNames(StringArray(packages.iterator()))
         }
     }
 
@@ -75,7 +92,13 @@ interface PlatformInterfaceWrapper : PlatformInterface {
         DefaultNetworkMonitor.setListener(null)
     }
 
-    override fun getInterfaces(): NetworkInterfaceIterator {
+    override fun getInterfaces(): NetworkInterfaceIterator =
+        runCatching { buildInterfaces() }.getOrElse {
+            Log.w("PlatformInterface", "getInterfaces failed: ${it.message}")
+            InterfaceArray(emptyList<LibboxNetworkInterface>().iterator())
+        }
+
+    private fun buildInterfaces(): NetworkInterfaceIterator {
         val networks = Application.connectivity.allNetworks
         val networkInterfaces = NetworkInterface.getNetworkInterfaces().toList()
         val interfaces = mutableListOf<LibboxNetworkInterface>()
@@ -155,22 +178,40 @@ interface PlatformInterfaceWrapper : PlatformInterface {
 
     override fun localDNSTransport(): LocalDNSTransport? = LocalResolver
 
-    @OptIn(ExperimentalEncodingApi::class)
-    override fun systemCertificates(): StringIterator {
-        val certificates = mutableListOf<String>()
-        val keyStore = KeyStore.getInstance("AndroidCAStore")
-        if (keyStore != null) {
-            keyStore.load(null, null)
-            val aliases = keyStore.aliases()
-            while (aliases.hasMoreElements()) {
-                val cert = keyStore.getCertificate(aliases.nextElement())
-                certificates.add(
-                    "-----BEGIN CERTIFICATE-----\n" + Base64.encode(cert.encoded) + "\n-----END CERTIFICATE-----",
-                )
-            }
-        }
-        return StringArray(certificates.iterator())
-    }
+    override fun underAppStore(): Boolean = false
+
+    override fun registerMyInterface(name: String?) {}
+
+    override fun cancelNotification(identifier: String?, typeID: Int) {}
+
+    override fun startNeighborMonitor(listener: NeighborUpdateListener?) {}
+
+    override fun closeNeighborMonitor(listener: NeighborUpdateListener?) {}
+
+    override fun tailscaleHostname(): String = ""
+
+    override fun readSystemSSHHostKey(): String = ""
+
+    override fun usePlatformShell(): Boolean = false
+
+    override fun checkPlatformShell() {}
+
+    override fun lookupUser(username: String?): PlatformUser = error("unsupported")
+
+    override fun lookupSFTPServer(): String = ""
+
+    override fun openShellSession(
+        user: PlatformUser?,
+        command: String?,
+        environ: StringIterator?,
+        term: String?,
+        rows: Int,
+        cols: Int,
+    ): ShellSession = error("unsupported")
+
+    override fun usePlatformBridge(): Boolean = false
+
+    override fun createBridge(options: BridgeOptions?): BridgeSession = error("unsupported")
 
     private class InterfaceArray(private val iterator: Iterator<LibboxNetworkInterface>) : NetworkInterfaceIterator {
         override fun hasNext(): Boolean = iterator.hasNext()

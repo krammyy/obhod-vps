@@ -17,13 +17,15 @@ import secrets
 import socket
 import ssl
 import sys
+import threading
 import time
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import TypeGuard
 
 APP_NAME = "OBHOD"
-APP_VERSION = "3.0.2"
+APP_VERSION = "3.1.0"
 DEVELOPER = "krammy"
 BUNDLED_SERVER_FILE = "server.json"
 TUN_NAME = "obh"
@@ -55,7 +57,7 @@ PROFILE_PROTOCOL_LABELS = {
 }
 _PROFILE_TAG = "profile"
 _PROFILE_PROTOCOL_FIELDS = {
-    "vless": {"uuid", "flow", "tls", "transport"},
+    "vless": {"uuid", "flow", "encryption", "tls", "transport"},
     "trojan": {"password", "tls", "transport"},
     "hysteria2": {"password", "tls", "obfs"},
     "shadowsocks": {"password", "method"},
@@ -750,12 +752,14 @@ def _validate_profile_tls(block: object, kind: str) -> None:
         )):
             raise ValueError("VPN: неподдерживаемый uTLS fingerprint")
     if "reality" in tls:
-        reality = _profile_fields(tls["reality"], {"enabled", "public_key", "short_id"}, "Reality")
+        reality = _profile_fields(tls["reality"], {"enabled", "public_key", "short_id", "key_share"}, "Reality")
         key, short_id = reality.get("public_key"), reality.get("short_id")
         if ("utls" not in tls or reality.get("enabled") is not True or not isinstance(key, str)
                 or not re.fullmatch(r"[A-Za-z0-9_-]{43}", key) or not isinstance(short_id, str)
                 or not re.fullmatch(r"(?:[0-9a-fA-F]{2}){0,8}", short_id)):
             raise ValueError("VPN: некорректные параметры Reality")
+        if "key_share" in reality and reality["key_share"] not in ("", "classical", "hybrid"):
+            raise ValueError("VPN: некорректный key_share Reality")
 
 
 def _validate_profile_outbound(block: object, host: str) -> dict:
@@ -792,6 +796,24 @@ def _validate_profile_outbound(block: object, host: str) -> dict:
                 raise ValueError("VPN: некорректный путь HTTPUpgrade")
             if "host" in hu and (not _profile_string(hu["host"], 512) or not hu["host"].isascii()):
                 raise ValueError("VPN: некорректный host HTTPUpgrade")
+        elif tr_type == "xhttp":
+            xh = _profile_fields(
+                tr,
+                {
+                    "type", "mode", "host", "path", "headers",
+                    "x_padding_bytes", "no_grpc_header",
+                    "sc_max_each_post_bytes", "sc_min_posts_interval_ms", "xmux",
+                },
+                "XHTTP",
+            )
+            mode = xh.get("mode", "auto")
+            if mode not in ("auto", "packet-up", "stream-up", "stream-one"):
+                raise ValueError("VPN: некорректный режим XHTTP")
+            path = xh.get("path", "/")
+            if path and (not _profile_string(path, 4096) or not path.startswith("/")):
+                raise ValueError("VPN: некорректный путь XHTTP")
+            if "host" in xh and xh["host"] and (not _profile_string(xh["host"], 512) or not xh["host"].isascii()):
+                raise ValueError("VPN: некорректный host XHTTP")
         else:
             raise ValueError("VPN: неподдерживаемый транспорт")
     if kind in ("vless", "vmess", "tuic"):
@@ -867,7 +889,15 @@ def _validate_profile_outbound(block: object, host: str) -> dict:
     return outbound
 
 
+def is_auto_select(server: dict) -> bool:
+    return bool(server.get("auto_select_group"))
+
+
 def validate_server(server: dict) -> dict:
+    if is_auto_select(server):
+        server["host"] = "auto"
+        server["name"] = (str(server.get("name") or "Авто выбор").strip() or "Авто выбор")[:40]
+        return server
     if protocol := native_protocol(server):
         native_path(server)
         if any(key in server for key in ("outbound", "hy2", "ss")) or {"awg_id", "ovpn_id"} <= server.keys():
@@ -984,21 +1014,25 @@ def get_subscriptions() -> list[dict]:
 
 
 def save_subscription(url: str, *, name: str = "", meta: dict | None = None,
-                      auto_update_hours: int = 24) -> dict:
+                      auto_update_hours: int | None = None) -> dict:
     settings = load_settings()
     subs = list(settings.get("subscriptions") or [])
     now = int(time.time())
     entry = next((s for s in subs if s.get("url") == url), None)
+    default_hours = int((meta or {}).get("update_interval") or auto_update_hours or 24)
     if entry is None:
-        entry = {"url": url, "name": name or url, "auto_update_hours": int(auto_update_hours)}
+        entry = {"url": url, "name": name or url, "auto_update_hours": default_hours}
         subs.append(entry)
     else:
         if name:
             entry["name"] = name
-        entry["auto_update_hours"] = int(auto_update_hours)
+        if auto_update_hours is not None:
+            entry["auto_update_hours"] = int(auto_update_hours)
+        elif meta and meta.get("update_interval"):
+            entry["auto_update_hours"] = int(meta["update_interval"])
     entry["updated_at"] = now
     if meta:
-        for k in ("upload", "download", "total", "expire", "title"):
+        for k in ("upload", "download", "total", "expire", "title", "support_url", "announce_url", "web_url"):
             if k in meta and meta[k] is not None:
                 entry[k] = meta[k]
         if meta.get("title") and not name:
@@ -1015,28 +1049,234 @@ def remove_subscription(url: str, *, delete_servers: bool = False) -> None:
     save_settings(settings)
     if delete_servers:
         data = load_servers()
+        removed_ids = {
+            s.get("id") for s in data["servers"]
+            if (s.get("profile_options") or {}).get("subscription_url") == url
+            or s.get("auto_select_group") == url
+        }
         data["servers"] = [
             s for s in data["servers"]
-            if (s.get("profile_options") or {}).get("subscription_url") != url
+            if s.get("id") not in removed_ids
         ]
+        for s in data["servers"]:
+            if s.get("backup_id") in removed_ids:
+                s["backup_id"] = ""
+        if data.get("active") in removed_ids:
+            data["active"] = data["servers"][0]["id"] if data["servers"] else ""
         save_servers(data)
 
 
-def refresh_subscription(url: str) -> tuple[int, dict]:
-    """Re-fetch a subscription URL and replace/add its profiles cleanly."""
+def get_custom_groups() -> list[dict]:
+    stored = load_settings().get("custom_groups")
+    return list(stored) if isinstance(stored, list) else []
+
+
+def save_custom_group(
+    group_id: str | None,
+    name: str,
+    *,
+    auto_select: bool = True,
+    member_ids: list[str] | None = None,
+) -> dict:
+    """Create or update a user-defined VPN group with optional Auto-Select (urltest) node."""
+    clean_name = str(name or "").strip()[:48]
+    if not clean_name:
+        raise ValueError("Укажи название группы")
+    gid = str(group_id or "").strip()
+    if not gid or not gid.startswith("group:"):
+        gid = f"group:{uuid.uuid4().hex[:10]}"
+    members_set = {str(m).strip() for m in (member_ids or []) if str(m).strip()}
+
+    settings = load_settings()
+    groups = [g for g in (settings.get("custom_groups") or []) if isinstance(g, dict)]
+    existing = next((g for g in groups if g.get("id") == gid), None)
+    entry = {
+        "id": gid,
+        "name": clean_name,
+        "auto_select": bool(auto_select),
+        "updated_at": int(time.time()),
+    }
+    if existing is not None:
+        existing.update(entry)
+    else:
+        groups.append(entry)
+    settings["custom_groups"] = groups
+    save_settings(settings)
+
+    data = load_servers()
+    prev_auto = next((s for s in data["servers"] if s.get("auto_select_group") == gid), None)
+    actual_members: list[dict] = []
+    for s in data["servers"]:
+        if is_auto_select(s):
+            continue
+        sid = str(s.get("id") or "")
+        opts = dict(s.get("profile_options") or {})
+        cur_sub = str(opts.get("subscription_url") or "")
+        if sid in members_set and not cur_sub.startswith("https://"):
+            opts["subscription_url"] = gid
+            opts["group"] = clean_name
+            s["profile_options"] = opts
+            actual_members.append(s)
+        elif cur_sub == gid and sid not in members_set:
+            opts.pop("subscription_url", None)
+            opts.pop("group", None)
+            if opts:
+                s["profile_options"] = opts
+            else:
+                s.pop("profile_options", None)
+
+    # Maintain Auto-Select (urltest) node if enabled and >=2 sing-box members
+    sb_members = [m for m in actual_members if not native_protocol(m)]
+    data["servers"] = [s for s in data["servers"] if s.get("auto_select_group") != gid]
+    if auto_select and len(sb_members) >= 2:
+        auto_node: dict = {
+            "id": prev_auto["id"] if prev_auto and prev_auto.get("id") else new_server_id(),
+            "name": "Авто выбор",
+            "host": "auto",
+            "auto_select_group": gid,
+            "enabled": bool(prev_auto.get("enabled", False)) if prev_auto else False,
+            "vpn_mode": str(prev_auto.get("vpn_mode") or "all") if prev_auto else "all",
+            "vpn_rules": list(prev_auto.get("vpn_rules") or []) if prev_auto else [],
+            "kill_switch": bool(prev_auto.get("kill_switch", False)) if prev_auto else False,
+            "kill_switch_scope": str(prev_auto.get("kill_switch_scope") or "vpn_rules") if prev_auto else "vpn_rules",
+            "kill_switch_strict_when_off": bool(prev_auto.get("kill_switch_strict_when_off", False)) if prev_auto else False,
+            "profile_options": {"subscription_url": gid, "group": clean_name},
+        }
+        data["servers"].append(auto_node)
+
+    save_servers(data)
+    return entry
+
+
+def delete_custom_group(group_id: str, *, delete_members: bool = False) -> None:
+    """Remove a custom group; either keep member VPNs standalone or delete them too."""
+    gid = str(group_id or "").strip()
+    settings = load_settings()
+    settings["custom_groups"] = [
+        g for g in (settings.get("custom_groups") or [])
+        if isinstance(g, dict) and g.get("id") != gid
+    ]
+    save_settings(settings)
+
+    data = load_servers()
+    removed_ids: set[str] = set()
+    kept: list[dict] = []
+    for s in data["servers"]:
+        sid = str(s.get("id") or "")
+        if s.get("auto_select_group") == gid:
+            removed_ids.add(sid)
+            continue
+        opts = dict(s.get("profile_options") or {})
+        if opts.get("subscription_url") == gid:
+            if delete_members:
+                removed_ids.add(sid)
+                continue
+            opts.pop("subscription_url", None)
+            opts.pop("group", None)
+            if opts:
+                s["profile_options"] = opts
+            else:
+                s.pop("profile_options", None)
+        kept.append(s)
+
+    if removed_ids:
+        for s in kept:
+            if s.get("backup_id") in removed_ids:
+                s["backup_id"] = ""
+    data["servers"] = kept
+    if data.get("active") in removed_ids:
+        data["active"] = kept[0]["id"] if kept else ""
+    save_servers(data)
+
+
+def _carry_vpn_user_fields(dst: dict, prev: dict | None) -> None:
+    if not prev:
+        return
+    for k in (
+        "id", "enabled", "backup_id", "vpn_mode", "vpn_rules",
+        "kill_switch", "kill_switch_scope", "kill_switch_strict_when_off",
+    ):
+        if k in prev:
+            dst[k] = prev[k]
+
+
+def refresh_subscription(
+    url: str,
+    *,
+    default_mode: str = "all",
+    default_rules: list[str] | None = None,
+    default_ks: bool = False,
+    default_ks_scope: str = "vpn_rules",
+    default_ks_strict: bool = False,
+    enable_auto_if_none: bool = False,
+) -> tuple[int, dict]:
+    """Re-fetch a subscription URL, keep user routing/KS settings, and maintain Auto-Select node."""
     import obhod_profiles as profiles
     fetched, meta = profiles.fetch_subscription(url)
     sub_name = str(meta.get("title") or "").strip()
     entry = save_subscription(url, name=sub_name, meta=meta)
+    group_label = str(entry.get("name") or sub_name or url)
     data = load_servers()
-    kept = [s for s in data["servers"] if (s.get("profile_options") or {}).get("subscription_url") != url]
-    for srv in fetched:
+    prev_group = [
+        s for s in data["servers"]
+        if (s.get("profile_options") or {}).get("subscription_url") == url
+        or s.get("auto_select_group") == url
+    ]
+    prev_auto = next((s for s in prev_group if is_auto_select(s)), None)
+    prev_by_key: dict[tuple[str, str], dict] = {}
+    prev_by_name: dict[str, dict] = {}
+    for s in prev_group:
+        if is_auto_select(s):
+            continue
+        prev_by_key[(str(s.get("name") or ""), str(s.get("host") or ""))] = s
+        prev_by_name[str(s.get("name") or "")] = s
+
+    kept = [
+        s for s in data["servers"]
+        if (s.get("profile_options") or {}).get("subscription_url") != url
+        and s.get("auto_select_group") != url
+    ]
+    any_enabled_before = any(s.get("enabled") for s in data["servers"])
+
+    new_group: list[dict] = []
+    if len(fetched) >= 2:
+        auto_rec: dict = {
+            "id": new_server_id(),
+            "name": "Авто выбор",
+            "host": "auto",
+            "added": time.strftime("%Y-%m-%d"),
+            "auto_select_group": url,
+            "profile_options": {"subscription_url": url, "group": group_label},
+            "vpn_mode": default_mode,
+            "vpn_rules": list(default_rules or []),
+            "kill_switch": bool(default_ks),
+            "kill_switch_scope": "all" if default_ks_scope == "all" else "vpn_rules",
+            "kill_switch_strict_when_off": bool(default_ks_strict),
+        }
+        _carry_vpn_user_fields(auto_rec, prev_auto)
+        if enable_auto_if_none and not any_enabled_before and not prev_auto:
+            auto_rec["enabled"] = True
+        new_group.append(auto_rec)
+
+    for idx, srv in enumerate(fetched):
         opts = dict(srv.get("profile_options") or {})
         opts["subscription_url"] = url
-        if entry.get("name"):
-            opts["group"] = entry["name"]
+        opts["group"] = group_label
         srv["profile_options"] = opts
-        kept.append(srv)
+        prev = prev_by_key.get((str(srv.get("name") or ""), str(srv.get("host") or ""))) or prev_by_name.get(str(srv.get("name") or ""))
+        if prev:
+            _carry_vpn_user_fields(srv, prev)
+        else:
+            srv["vpn_mode"] = default_mode
+            srv["vpn_rules"] = list(default_rules or [])
+            srv["kill_switch"] = bool(default_ks)
+            srv["kill_switch_scope"] = "all" if default_ks_scope == "all" else "vpn_rules"
+            srv["kill_switch_strict_when_off"] = bool(default_ks_strict)
+            if enable_auto_if_none and len(fetched) == 1 and idx == 0 and not any_enabled_before:
+                srv["enabled"] = True
+        new_group.append(srv)
+
+    kept.extend(new_group)
     data["servers"] = kept
     if data.get("active") not in {s.get("id") for s in kept} and kept:
         data["active"] = kept[0]["id"]
@@ -1113,11 +1353,64 @@ def _is_ip(value: str) -> bool:
         return False
 
 
+_DNS_CACHE: dict[str, tuple[str, float]] = {}
+_DNS_CACHE_TTL = 600.0
+_DNS_CACHE_LOCK = threading.Lock()
+
+
 def server_ip(server: dict) -> str:
-    host = server["host"]
+    host = str(server.get("host") or "").strip()
     if _is_ip(host):
         return host
-    return socket.gethostbyname(host)
+    now = time.monotonic()
+    with _DNS_CACHE_LOCK:
+        cached = _DNS_CACHE.get(host)
+        if cached and now - cached[1] < _DNS_CACHE_TTL:
+            return cached[0]
+    ip = socket.gethostbyname(host)
+    with _DNS_CACHE_LOCK:
+        _DNS_CACHE[host] = (ip, now)
+    return ip
+
+
+def _resolve_servers_ips(servers: list[dict]) -> dict[str, str]:
+    """Resolve hostnames for a batch of servers in parallel (using TTL DNS cache)."""
+    result: dict[str, str] = {}
+    to_resolve: list[str] = []
+    now = time.monotonic()
+    for srv in servers:
+        host = str(srv.get("host") or "").strip()
+        if not host or host == "auto":
+            continue
+        if _is_ip(host):
+            result[host] = host
+            continue
+        with _DNS_CACHE_LOCK:
+            cached = _DNS_CACHE.get(host)
+            if cached and now - cached[1] < _DNS_CACHE_TTL:
+                result[host] = cached[0]
+                continue
+        if host not in to_resolve:
+            to_resolve.append(host)
+    if not to_resolve:
+        return result
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _lookup(h: str) -> tuple[str, str | None]:
+        try:
+            ip = socket.gethostbyname(h)
+            with _DNS_CACHE_LOCK:
+                _DNS_CACHE[h] = (ip, time.monotonic())
+            return h, ip
+        except Exception:
+            return h, None
+
+    with ThreadPoolExecutor(max_workers=min(12, len(to_resolve))) as pool:
+        for h, ip in pool.map(_lookup, to_resolve):
+            if ip:
+                result[h] = ip
+    return result
 
 
 def server_label(server: dict | None) -> str:
@@ -1203,6 +1496,17 @@ def build_outbounds(server: dict, transport: str) -> tuple[list[dict], str]:
     if "outbound" in server:
         outbound = copy.deepcopy(_validate_profile_outbound(server["outbound"], server["host"]))
         outbound["tag"] = _PROFILE_TAG
+        # Classic TCP Reality nodes use single-segment classical key_share so DPI/TSPU
+        # does not drop 2-segment post-quantum ClientHello; XHTTP keeps default hybrid.
+        tls_cfg = outbound.get("tls")
+        if (
+            isinstance(tls_cfg, dict)
+            and isinstance(tls_cfg.get("reality"), dict)
+            and tls_cfg["reality"].get("enabled") is True
+            and not outbound.get("transport")
+            and not tls_cfg["reality"].get("key_share")
+        ):
+            tls_cfg["reality"]["key_share"] = "classical"
         if not _is_ip(outbound["server"]):
             # Bootstrap the proxy endpoint without going through its own DoH detour.
             outbound["domain_resolver"] = "dns-local"
@@ -1802,13 +2106,21 @@ def parse_vpn_rules(items: list[str] | str) -> dict[str, list[str]]:
 
 
 def vpn_protocol_label(server: dict) -> str:
+    if is_auto_select(server):
+        return "Авто выбор"
     if native := native_protocol(server):
         return native
     if "outbound" in server:
         ob = server["outbound"]
         kind = str(ob.get("type") or "").lower()
-        if kind == "vless" and (ob.get("tls") or {}).get("reality", {}).get("enabled"):
-            return "VLESS Reality"
+        tr_type = str((ob.get("transport") or {}).get("type") or "").lower()
+        is_reality = bool((ob.get("tls") or {}).get("reality", {}).get("enabled"))
+        if kind == "vless":
+            if tr_type == "xhttp":
+                return "VLESS XHTTP"
+            if is_reality:
+                return "VLESS Reality"
+            return "VLESS"
         return PROFILE_PROTOCOL_LABELS.get(kind, kind.upper())
     if server.get("hy2") or server.get("ss"):
         return "VPS"
@@ -1896,11 +2208,80 @@ def build_multi_config(
     direct_server_cidrs: list[str] = []
     vpn_tags: dict[str, str] = {}
 
+    # Pre-resolve all needed server hostnames in parallel with TTL cache
+    resolve_batch: list[dict] = []
+    for vpn in enabled_vpns:
+        vid = str(vpn.get("id") or "")
+        eff = by_id.get(overrides.get(vid, ""), vpn)
+        if native_protocol(eff):
+            eff = vpn
+        if is_auto_select(eff):
+            sub_url = str(eff.get("auto_select_group") or "")
+            resolve_batch.extend(
+                s for s in all_servers
+                if not is_auto_select(s)
+                and not native_protocol(s)
+                and (s.get("profile_options") or {}).get("subscription_url") == sub_url
+            )
+        else:
+            resolve_batch.append(eff)
+    resolved_ips = _resolve_servers_ips(resolve_batch)
+
     for idx, vpn in enumerate(enabled_vpns):
         vid = str(vpn.get("id") or idx)
         effective = by_id.get(overrides.get(vid, ""), vpn)
         if native_protocol(effective):
             effective = vpn
+        if is_auto_select(effective):
+            sub_url = str(effective.get("auto_select_group") or "")
+            siblings = [
+                s for s in all_servers
+                if not is_auto_select(s)
+                and not native_protocol(s)
+                and (s.get("profile_options") or {}).get("subscription_url") == sub_url
+            ]
+            member_tags: list[str] = []
+            for n_idx, sib in enumerate(siblings):
+                try:
+                    c_obs, c_final = build_outbounds(sib, options["transport"])
+                except Exception:
+                    continue
+                prefix = f"v{idx}-n{n_idx}-"
+                tag_map: dict[str, str] = {}
+                for ob in c_obs:
+                    if ob.get("tag") == "direct":
+                        continue
+                    old_tag = ob["tag"]
+                    new_tag = prefix + old_tag
+                    tag_map[old_tag] = new_tag
+                    ob_copy = copy.deepcopy(ob)
+                    ob_copy["tag"] = new_tag
+                    if "outbounds" in ob_copy:
+                        ob_copy["outbounds"] = [tag_map.get(t, t) for t in ob_copy["outbounds"]]
+                    outbounds.append(ob_copy)
+                if c_final in tag_map:
+                    member_tags.append(tag_map[c_final])
+                try:
+                    ip = resolved_ips.get(str(sib.get("host") or "").strip()) or server_ip(sib)
+                    cidr = f"{ip}/{128 if ipaddress.ip_address(ip).version == 6 else 32}"
+                    if cidr not in direct_server_cidrs:
+                        direct_server_cidrs.append(cidr)
+                except Exception:
+                    pass
+            if member_tags:
+                auto_tag = f"v{idx}-auto"
+                outbounds.append({
+                    "type": "urltest",
+                    "tag": auto_tag,
+                    "outbounds": member_tags,
+                    "url": "https://www.gstatic.com/generate_204",
+                    "interval": "3m",
+                    "tolerance": 50,
+                    "idle_timeout": "10m",
+                    "interrupt_exist_connections": False,
+                })
+                vpn_tags[vid] = auto_tag
+            continue
         c_obs, c_final = build_outbounds(effective, options["transport"])
         prefix = f"v{idx}-"
         tag_map: dict[str, str] = {}
@@ -1918,7 +2299,7 @@ def build_multi_config(
         if c_final in tag_map:
             vpn_tags[vid] = tag_map[c_final]
         try:
-            ip = server_ip(effective)
+            ip = resolved_ips.get(str(effective.get("host") or "").strip()) or server_ip(effective)
             cidr = f"{ip}/{128 if ipaddress.ip_address(ip).version == 6 else 32}"
             if cidr not in direct_server_cidrs:
                 direct_server_cidrs.append(cidr)
@@ -2108,10 +2489,6 @@ def start_multi_obhod(active_overrides: dict[str, str] | None = None) -> tuple[b
             cfg_dict = build_multi_config(all_servers, active_overrides=active_overrides)
             cfg = config_file()
             _write_json(cfg, cfg_dict)
-            ok, detail = check_config(cfg)
-            if not ok:
-                emit_log(f"Конфигурация sing-box отклонена: {detail}", "ERROR")
-                return False, detail
         except Exception as exc:
             emit_log(f"Ошибка сборки мульти-конфига: {exc}", "ERROR")
             return False, str(exc)
@@ -2119,8 +2496,6 @@ def start_multi_obhod(active_overrides: dict[str, str] | None = None) -> tuple[b
         was_running = plat.find_running_pid() is not None
         if was_running:
             plat.stop_singbox()
-            plat.clear_leftovers()
-            time.sleep(0.15)
         if not plat.launch_singbox(cfg):
             tail = plat.core_log_tail()
             plat.clear_leftovers()

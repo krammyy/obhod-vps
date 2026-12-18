@@ -69,11 +69,11 @@ fun ObhodSettingsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var autoReturn by remember(settings) { mutableStateOf(settings.autoReturn) }
-    var autoStart by remember(settings) { mutableStateOf(settings.autoStart) }
-    var diagnosticMode by remember(settings) { mutableStateOf(settings.diagnosticMode) }
-    var dnsServer by remember(settings) { mutableStateOf(settings.dnsServer) }
-    var mtuText by remember(settings) { mutableStateOf(settings.mtu.toString()) }
+    var autoReturn by remember(settings.autoReturn) { mutableStateOf(settings.autoReturn) }
+    var autoStart by remember(settings.autoStart) { mutableStateOf(settings.autoStart) }
+    var diagnosticMode by remember(settings.diagnosticMode) { mutableStateOf(settings.diagnosticMode) }
+    var dnsServer by remember(settings.dnsServer) { mutableStateOf(settings.dnsServer) }
+    var mtuText by remember(settings.mtu) { mutableStateOf(settings.mtu.toString()) }
 
     var checkingUpdate by remember { mutableStateOf(false) }
     var updateResult by remember { mutableStateOf<UpdateCheckResult?>(null) }

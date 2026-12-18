@@ -19,12 +19,17 @@ import kotlin.coroutines.suspendCoroutine
 
 object LocalResolver : LocalDNSTransport {
     private const val RCODE_NXDOMAIN = 3
+    private const val RCODE_SERVFAIL = 2
 
     override fun raw(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
 
     @RequiresApi(Build.VERSION_CODES.Q)
     override fun exchange(ctx: ExchangeContext, message: ByteArray) {
-        val defaultNetwork = DefaultNetworkMonitor.defaultNetwork ?: error("missing default interface")
+        val defaultNetwork = DefaultNetworkMonitor.defaultNetwork
+        if (defaultNetwork == null) {
+            ctx.errorCode(RCODE_SERVFAIL)
+            return
+        }
         return runBlocking {
             suspendCoroutine { continuation ->
                 val signal = CancellationSignal()
@@ -67,7 +72,11 @@ object LocalResolver : LocalDNSTransport {
     }
 
     override fun lookup(ctx: ExchangeContext, network: String, domain: String) {
-        val defaultNetwork = DefaultNetworkMonitor.defaultNetwork ?: error("missing default interface")
+        val defaultNetwork = DefaultNetworkMonitor.defaultNetwork
+        if (defaultNetwork == null) {
+            ctx.errorCode(RCODE_SERVFAIL)
+            return
+        }
         return runBlocking {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 suspendCoroutine { continuation ->

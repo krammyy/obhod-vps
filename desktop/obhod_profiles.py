@@ -25,6 +25,7 @@ _COMMON_TLS = {"sni", "alpn", "insecure", "allowInsecure"}
 _V2RAY = _COMMON_TLS | {
     "type", "security", "fp", "pbk", "sid", "spx", "headerType",
     "host", "path", "packetEncoding", "serviceName", "mode",
+    "fm", "extra", "authority",
 }
 _ZERO_UUID = "00000000-0000-0000-0000-000000000000"
 
@@ -72,10 +73,72 @@ def _tls(q: dict[str, str], host: str, security: str) -> dict:
     return tls
 
 
+def _build_xhttp_transport(
+    *,
+    mode: str = "auto",
+    host: str = "",
+    path: str = "/",
+    extra: object = None,
+) -> dict:
+    tr: dict = {"type": "xhttp"}
+    m = (mode or "auto").strip().lower()
+    if m in ("auto", "packet-up", "stream-up", "stream-one"):
+        tr["mode"] = m
+    else:
+        tr["mode"] = "auto"
+    if host:
+        tr["host"] = str(host).strip()
+    if path:
+        p = str(path).strip()
+        tr["path"] = p if p.startswith("/") else "/" + p
+    ex: dict | None = None
+    if isinstance(extra, dict):
+        ex = extra
+    elif isinstance(extra, str) and extra.strip():
+        try:
+            parsed_ex = json.loads(extra.strip())
+            if isinstance(parsed_ex, dict):
+                ex = parsed_ex
+        except Exception:
+            ex = None
+    if ex:
+        if ex.get("xPaddingBytes"):
+            tr["x_padding_bytes"] = str(ex["xPaddingBytes"])
+        if ex.get("noGRPCHeader") is True:
+            tr["no_grpc_header"] = True
+        if ex.get("scMaxEachPostBytes"):
+            tr["sc_max_each_post_bytes"] = str(ex["scMaxEachPostBytes"])
+        if ex.get("scMinPostsIntervalMs"):
+            tr["sc_min_posts_interval_ms"] = str(ex["scMinPostsIntervalMs"])
+        if isinstance(ex.get("headers"), dict) and ex["headers"]:
+            tr["headers"] = {str(k): str(v) for k, v in ex["headers"].items()}
+        raw_xmux = ex.get("xmux")
+        if isinstance(raw_xmux, dict):
+            xmux_map = {
+                "maxConnections": "max_connections",
+                "maxConcurrency": "max_concurrency",
+                "cMaxReuseTimes": "c_max_reuse_times",
+                "hMaxRequestTimes": "h_max_request_times",
+                "hMaxReusableSecs": "h_max_reusable_secs",
+                "hKeepAlivePeriod": "h_keep_alive_period",
+            }
+            xmux: dict = {}
+            for src_k, dst_k in xmux_map.items():
+                val = raw_xmux.get(src_k)
+                if val is None or val == "" or val == 0 or val == "0":
+                    continue
+                xmux[dst_k] = str(val) if dst_k != "h_keep_alive_period" else int(val)
+            if xmux:
+                tr["xmux"] = xmux
+    return tr
+
+
 def _v2ray(q: dict[str, str], scheme: str, host: str, credential: str) -> dict:
     transport = q.get("type", "tcp").lower()
-    if transport not in ("tcp", "raw", "ws", "grpc", "httpupgrade") or q.get("headerType", "none") not in ("none", ""):
-        raise ValueError("Поддерживаются только TCP, WebSocket, gRPC и HTTPUpgrade")
+    if transport == "splithttp":
+        transport = "xhttp"
+    if transport not in ("tcp", "raw", "ws", "grpc", "httpupgrade", "xhttp") or q.get("headerType", "none") not in ("none", ""):
+        raise ValueError("Поддерживаются только TCP, XHTTP, WebSocket, gRPC и HTTPUpgrade")
     security = q.get("security", "tls" if scheme == "trojan" else "none").lower()
     if security not in ({"tls", "reality"} if scheme == "trojan" else {"none", "tls", "reality"}):
         raise ValueError("Неподдерживаемый режим защиты ссылки")
@@ -104,12 +167,20 @@ def _v2ray(q: dict[str, str], scheme: str, host: str, credential: str) -> dict:
         if q.get("host"):
             hu["host"] = q["host"]
         outbound["transport"] = hu
+    elif transport == "xhttp":
+        outbound["transport"] = _build_xhttp_transport(
+            mode=q.get("mode") or "auto",
+            host=q.get("host") or "",
+            path=q.get("path") or "/",
+            extra=q.get("extra"),
+        )
     elif q.get("host") or q.get("path") or q.get("serviceName"):
-        raise ValueError("Host/path/serviceName поддерживаются только для WS, gRPC или HTTPUpgrade")
+        raise ValueError("Host/path/serviceName поддерживаются только для WS, gRPC, HTTPUpgrade или XHTTP")
     if scheme == "vless":
-        if q.get("encryption", "none") != "none":
-            raise ValueError("VLESS Encryption не поддерживается")
-        if q.get("flow"):
+        enc = q.get("encryption", "none").strip()
+        if enc and enc != "none":
+            outbound["encryption"] = enc
+        if q.get("flow") and transport in ("tcp", "raw"):
             outbound["flow"] = q["flow"]
     return outbound
 
@@ -266,16 +337,142 @@ def _is_notice_server(server: dict) -> bool:
     )
 
 
+def _parse_xray_json_configs(text: str) -> list[dict]:
+    """Extract supported sing-box outbounds from an Xray JSON config or JSON array of configs."""
+    data = json.loads(text)
+    items = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+    servers: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        remark = str(item.get("remarks") or "").strip()
+        for ob in item.get("outbounds") or []:
+            if not isinstance(ob, dict):
+                continue
+            proto = str(ob.get("protocol") or "").lower()
+            if proto not in ("vless", "trojan", "vmess", "shadowsocks"):
+                continue
+            stream = ob.get("streamSettings") or {}
+            net = str(stream.get("network") or "tcp").lower()
+            if net == "splithttp":
+                net = "xhttp"
+            if net not in ("tcp", "raw", "ws", "grpc", "httpupgrade", "xhttp", ""):
+                continue
+            settings = ob.get("settings") or {}
+            host = ""
+            port = 443
+            outbound: dict | None = None
+            if proto == "vless":
+                vnext = (settings.get("vnext") or [{}])[0]
+                user = (vnext.get("users") or [{}])[0]
+                host = str(vnext.get("address") or "").strip()
+                port = int(vnext.get("port") or 443)
+                uid = str(user.get("id") or "").strip()
+                if not host or not uid:
+                    continue
+                outbound = {"type": "vless", "server": host, "server_port": port, "uuid": uid}
+                flow = str(user.get("flow") or "").strip()
+                if flow:
+                    outbound["flow"] = flow
+            elif proto == "trojan":
+                srv = (settings.get("servers") or [{}])[0]
+                host = str(srv.get("address") or "").strip()
+                port = int(srv.get("port") or 443)
+                pwd = str(srv.get("password") or "").strip()
+                if not host or not pwd:
+                    continue
+                outbound = {"type": "trojan", "server": host, "server_port": port, "password": pwd}
+            elif proto == "shadowsocks":
+                srv = (settings.get("servers") or [{}])[0]
+                host = str(srv.get("address") or "").strip()
+                port = int(srv.get("port") or 8388)
+                method = str(srv.get("method") or "").strip()
+                pwd = str(srv.get("password") or "").strip()
+                if not host or not method or not pwd:
+                    continue
+                outbound = {"type": "shadowsocks", "server": host, "server_port": port, "method": method, "password": pwd}
+            if outbound is None:
+                continue
+            sec = str(stream.get("security") or "none").lower()
+            if sec in ("tls", "reality"):
+                sec_cfg = stream.get("realitySettings" if sec == "reality" else "tlsSettings") or {}
+                sni = str(sec_cfg.get("serverName") or host).strip()
+                fp = str(sec_cfg.get("fingerprint") or "chrome").strip()
+                tls: dict = {"enabled": True, "server_name": sni, "utls": {"enabled": True, "fingerprint": fp}}
+                if sec == "reality":
+                    pbk = str(sec_cfg.get("publicKey") or "").strip()
+                    sid = str(sec_cfg.get("shortId") or "").strip()
+                    if not pbk:
+                        continue
+                    tls["reality"] = {"enabled": True, "public_key": pbk, "short_id": sid}
+                outbound["tls"] = tls
+            if net == "ws":
+                ws = stream.get("wsSettings") or {}
+                tr: dict = {"type": "ws", "path": str(ws.get("path") or "/")}
+                hdrs = ws.get("headers") or {}
+                if hdrs.get("Host"):
+                    tr["headers"] = {"Host": str(hdrs["Host"])}
+                outbound["transport"] = tr
+            elif net == "grpc":
+                gr = stream.get("grpcSettings") or {}
+                outbound["transport"] = {"type": "grpc", "service_name": str(gr.get("serviceName") or "")}
+            elif net == "httpupgrade":
+                hu = stream.get("httpupgradeSettings") or {}
+                tr = {"type": "httpupgrade", "path": str(hu.get("path") or "/")}
+                if hu.get("host"):
+                    tr["host"] = str(hu["host"])
+                outbound["transport"] = tr
+            elif net == "xhttp":
+                xh = stream.get("xhttpSettings") or stream.get("splithttpSettings") or {}
+                outbound["transport"] = _build_xhttp_transport(
+                    mode=str(xh.get("mode") or "auto"),
+                    host=str(xh.get("host") or ""),
+                    path=str(xh.get("path") or "/"),
+                    extra=xh.get("extra"),
+                )
+                outbound.pop("flow", None)
+            try:
+                name = remark or host
+                rec = core.validate_server({
+                    "id": core.new_server_id(),
+                    "name": name[:40],
+                    "host": host,
+                    "added": time.strftime("%Y-%m-%d"),
+                    "outbound": outbound,
+                })
+                if not _is_notice_server(rec):
+                    servers.append(rec)
+            except ValueError:
+                continue
+            if len(servers) > _MAX_PROFILES:
+                raise ValueError("Слишком много VPN-профилей в списке")
+    return servers
+
+
 def parse_profiles(text: str) -> list[dict]:
-    """Read VPN URI lines or a single base64-encoded UTF-8 list. Never fetch URLs."""
+    """Read VPN URI lines, base64-encoded list, or Xray JSON array. Never fetch URLs."""
     if len(text) > MAX_PROFILE_BYTES or len(text.encode("utf-8", errors="replace")) > MAX_PROFILE_BYTES:
         raise ValueError("Список VPN превышает допустимый размер")
     text = text.strip().removeprefix("\ufeff").strip()
+    if text.startswith(("[", "{")):
+        try:
+            json_servers = _parse_xray_json_configs(text)
+            if json_servers:
+                return json_servers
+        except ValueError:
+            pass
     if "://" not in text and text:
         try:
             text = _base64_text("".join(text.split()))
         except ValueError:
             raise ValueError("Ожидаются VPN-ссылки или список ссылок в base64") from None
+        if text.strip().startswith(("[", "{")):
+            try:
+                json_servers = _parse_xray_json_configs(text)
+                if json_servers:
+                    return json_servers
+            except ValueError:
+                pass
     servers = []
     notices = []
     first_error = ""
@@ -323,8 +520,8 @@ def _subscription_headers() -> dict[str, str]:
     os_ver = platform.version() or platform.release() or "10.0"
     model = re.sub(r"[^\x20-\x7e]", "", socket.gethostname() or "PC")[:64] or "PC"
     return {
-        "User-Agent": f"{core.APP_NAME}/{core.APP_VERSION}",
-        "Accept": "text/plain, application/octet-stream, */*",
+        "User-Agent": f"sing-box/1.14.9 {core.APP_NAME}/{core.APP_VERSION}",
+        "Accept": "text/plain, application/octet-stream, application/json, */*",
         "x-hwid": _device_hwid(),
         "x-device-os": os_name,
         "x-ver-os": os_ver[:64],
@@ -388,6 +585,22 @@ def fetch_subscription(url: str) -> tuple[list[dict], dict]:
                         except Exception:
                             pass
                     meta["title"] = title[:64]
+                upd = headers.get("Profile-Update-Interval") or headers.get("profile-update-interval")
+                if upd:
+                    try:
+                        iv = int(str(upd).strip())
+                        if 1 <= iv <= 720:
+                            meta["update_interval"] = iv
+                    except ValueError:
+                        pass
+                for hdr_key, meta_key in (
+                    ("support-url", "support_url"),
+                    ("announce-url", "announce_url"),
+                    ("profile-web-page-url", "web_url"),
+                ):
+                    hv = headers.get(hdr_key) or headers.get(hdr_key.title())
+                    if hv and str(hv).strip().startswith("https://"):
+                        meta[meta_key] = str(hv).strip()[:512]
             body = response.read(MAX_PROFILE_BYTES + 1)
     except (OSError, ValueError) as exc:
         if isinstance(exc, urllib.error.HTTPError):

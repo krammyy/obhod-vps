@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="ru">
 <head>
-  <meta charset="UTF-8" />
+<meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>OBHOD</title>
   <style>
@@ -55,7 +55,7 @@
     }
 
     .obhod-shell {
-      --o-font-sans: "PT Sans", "Golos Text", "Segoe UI", "DejaVu Sans", sans-serif;
+      --o-font-sans: "PT Sans", "Golos Text", "Segoe UI", "DejaVu Sans", "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif;
       --o-font-mono: "JetBrains Mono", "FiraCode Nerd Font Mono", "DejaVu Sans Mono", monospace;
       background: var(--o-bg);
       color: var(--o-ink);
@@ -362,6 +362,7 @@
     .page {
       flex: 1;
       overflow-y: auto;
+      scrollbar-gutter: stable;
       padding: 20px;
       max-width: 1280px;
       width: 100%;
@@ -491,6 +492,7 @@
       min-height: 440px;
       max-height: 620px;
       overflow-y: auto;
+      scrollbar-gutter: stable;
       user-select: text;
     }
     .update-card {
@@ -524,6 +526,7 @@
       max-width: 560px;
       max-height: 90vh;
       overflow-y: auto;
+      scrollbar-gutter: stable;
       padding: 18px 20px;
       display: flex;
       flex-direction: column;
@@ -557,6 +560,152 @@
       font-size: 12px;
       font-weight: 600;
       max-width: 380px;
+    }
+
+    /* ═══ REDESIGNED GROUPS + RICH TELEMETRY ═══ */
+    .sec-title-wrap { display: flex; align-items: center; gap: 7px; }
+    .ping-mini-btn {
+      width: 26px; height: 26px; display: inline-flex; align-items: center; justify-content: center;
+      border-radius: 4px; border: 1px solid var(--o-border); background: var(--o-surface-2);
+      color: var(--o-muted); cursor: pointer; padding: 0; transition: background 0.14s, color 0.14s, border-color 0.14s;
+    }
+    .ping-mini-btn:hover { background: var(--o-hover); border-color: var(--o-border-strong); color: var(--o-ink); }
+    .ping-mini-btn.spinning svg { animation: sub-spin 0.7s linear infinite; }
+
+    .tele-seg {
+      display: inline-flex; background: var(--o-bg); border: 1px solid var(--o-border);
+      border-radius: 4px; padding: 2px; gap: 2px;
+    }
+    .tele-seg button {
+      border: 0; background: transparent; color: var(--o-muted); font-family: inherit;
+      font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 3px; cursor: pointer;
+      transition: background 0.14s, color 0.14s;
+    }
+    .tele-seg button.active { background: var(--o-inv-bg); color: var(--o-inv-ink); }
+    .tele-foot {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding-top: 6px; border-top: 1px solid var(--o-border); font-size: 11px; color: var(--o-muted);
+    }
+    .tele-ip-btn {
+      border: 0; background: transparent; color: var(--o-ink-2); font-family: var(--o-font-mono);
+      font-size: 11px; padding: 1px 4px; border-radius: 3px; cursor: pointer; transition: background 0.12s, color 0.12s;
+    }
+    .tele-ip-btn:hover { background: var(--o-hover); color: var(--o-ink); }
+    .tele-details-wrap { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 0.22s cubic-bezier(0.22, 1, 0.36, 1); }
+    .telemetry-box[data-expanded="true"] .tele-details-wrap { grid-template-rows: 1fr; }
+    .tele-details-inner { overflow: hidden; }
+    .tele-details-grid {
+      display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px;
+      padding-top: 10px; margin-top: 6px; border-top: 1px dashed var(--o-border);
+    }
+    .tele-kv {
+      background: var(--o-surface-2); border: 1px solid var(--o-border); border-radius: 4px;
+      padding: 7px 9px; display: flex; flex-direction: column; gap: 2px; min-width: 0;
+    }
+    .tele-kv-k { font-size: 10px; color: var(--o-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .tele-kv-v { font-size: 11.5px; color: var(--o-ink); font-family: var(--o-font-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .tele-exp-btn {
+      width: 22px; height: 22px; border: 1px solid var(--o-border); background: var(--o-surface-2);
+      color: var(--o-muted); border-radius: 4px; display: inline-flex; align-items: center; justify-content: center;
+      cursor: pointer; padding: 0; transition: color 0.14s, border-color 0.14s;
+    }
+    .tele-exp-btn:hover { color: var(--o-ink); border-color: var(--o-border-strong); }
+    .tele-exp-btn svg { transition: transform 0.2s ease; }
+    .telemetry-box[data-expanded="true"] .tele-exp-btn svg { transform: rotate(180deg); }
+
+    .sub-group { background: var(--o-surface); border: 1px solid var(--o-border); border-radius: 6px; overflow: visible; transition: border-color 0.18s ease; }
+    .sub-group[data-has-active="true"] { border-color: var(--o-border-strong); }
+    .sub-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 14px;
+      cursor: pointer; user-select: none; position: relative; border-radius: 6px 6px 0 0; transition: background 0.15s ease;
+    }
+    .sub-group[data-collapsed="true"] .sub-head { border-radius: 6px; }
+    .sub-head:hover { background: var(--o-surface-2); }
+    .sub-head-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+    .sub-chevron {
+      width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center;
+      color: var(--o-muted); flex-shrink: 0; transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), color 0.15s ease;
+    }
+    .sub-group[data-collapsed="false"] .sub-chevron { transform: rotate(90deg); color: var(--o-ink-2); }
+    .sub-head-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+    .sub-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .sub-title { font-size: 14px; font-weight: 700; color: var(--o-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sub-active-pill { font-size: 9.5px; font-weight: 700; letter-spacing: 0.05em; padding: 1px 6px; border-radius: 3px; background: var(--o-inv-bg); color: var(--o-inv-ink); flex-shrink: 0; }
+    .sub-meta-line { font-size: 11px; color: var(--o-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sub-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; position: relative; }
+    .sub-icon-btn {
+      width: 28px; height: 28px; display: inline-flex; align-items: center; justify-content: center;
+      border-radius: 4px; border: 1px solid transparent; background: transparent; color: var(--o-muted);
+      cursor: pointer; transition: background 0.14s, color 0.14s, border-color 0.14s; padding: 0;
+    }
+    .sub-icon-btn:hover { background: var(--o-hover); border-color: var(--o-border); color: var(--o-ink); }
+    @keyframes sub-spin { to { transform: rotate(360deg); } }
+    .sub-menu {
+      position: absolute; top: calc(100% + 6px); right: 0; min-width: 210px; background: var(--o-surface);
+      border: 1px solid var(--o-border-strong); border-radius: 6px; padding: 4px; box-shadow: 0 12px 32px rgba(0,0,0,0.5);
+      z-index: 40; display: flex; flex-direction: column; gap: 2px;
+    }
+    .sub-menu-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%;
+      padding: 7px 10px; border: 0; border-radius: 4px; background: transparent; color: var(--o-ink-2);
+      font-family: inherit; font-size: 12px; text-align: left; cursor: pointer; transition: background 0.12s, color 0.12s;
+    }
+    .sub-menu-item:hover { background: var(--o-hover); color: var(--o-ink); }
+    .sub-menu-item.muted-info { color: var(--o-muted); font-size: 11px; cursor: default; pointer-events: none; }
+    .sub-menu-sep { height: 1px; background: var(--o-border); margin: 3px 4px; }
+    .sub-progress-bar { height: 2px; background: var(--o-border); width: 100%; }
+    .sub-progress-fill { height: 100%; background: var(--o-ink); }
+    .sub-collapse-wrap { display: grid; grid-template-rows: 1fr; transition: grid-template-rows 0.22s cubic-bezier(0.22, 1, 0.36, 1); }
+    .sub-group[data-collapsed="true"] .sub-collapse-wrap { grid-template-rows: 0fr; }
+    .sub-collapse-inner { overflow: hidden; }
+    .sub-body { border-top: 1px solid var(--o-border); display: flex; flex-direction: column; border-radius: 0 0 6px 6px; overflow: hidden; }
+    .sub-auto-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 14px; background: var(--o-surface-2); border-bottom: 1px solid var(--o-border); }
+    .sub-auto-row[data-on="true"] { background: var(--o-hover); }
+    .sub-node-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 14px; background: var(--o-surface); border-bottom: 1px solid var(--o-border); }
+    .sub-node-row:last-child { border-bottom: 0; }
+    .sub-node-row:hover, .sub-node-row[data-on="true"] { background: var(--o-surface-2); }
+    .sub-node-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+    .sub-node-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
+    .sub-node-name-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .sub-node-name { font-size: 13px; font-weight: 600; color: var(--o-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sub-node-sub { font-size: 11px; color: var(--o-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sub-node-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .sub-tag { font-family: var(--o-font-mono); font-size: 9.5px; font-weight: 600; color: var(--o-muted); background: var(--o-bg); border: 1px solid var(--o-border); border-radius: 3px; padding: 1px 5px; flex-shrink: 0; }
+    .sub-tag-inv { background: var(--o-inv-bg); color: var(--o-inv-ink); border-color: var(--o-inv-bg); }
+    .sub-ping { font-family: var(--o-font-mono); font-size: 11px; color: var(--o-muted); border-bottom: 1px solid var(--o-border); padding-bottom: 1px; min-width: 38px; text-align: right; }
+    .sub-node-row[data-on="true"] .sub-ping, .sub-auto-row[data-on="true"] .sub-ping { color: var(--o-ink); border-bottom-color: var(--o-border-strong); }
+    .sub-footer-toggle { width: 100%; padding: 8px 14px; border: 0; border-top: 1px solid var(--o-border); background: var(--o-surface); color: var(--o-muted); font-family: inherit; font-size: 11px; font-weight: 600; cursor: pointer; text-align: center; }
+    .sub-footer-toggle:hover { background: var(--o-surface-2); color: var(--o-ink); }
+    .grp-pick-list { display: flex; flex-direction: column; gap: 6px; max-height: 210px; overflow-y: auto; padding-right: 2px; }
+    .grp-pick-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border-radius: 4px; border: 1px solid var(--o-border); background: var(--o-surface-2); cursor: pointer; }
+    .grp-pick-item[data-checked="true"] { border-color: var(--o-ink); background: var(--o-hover); }
+    .grp-chk { width: 15px; height: 15px; border-radius: 3px; border: 1px solid var(--o-border-strong); display: inline-flex; align-items: center; justify-content: center; font-size: 10px; font-weight: 700; flex-shrink: 0; }
+    .grp-pick-item[data-checked="true"] .grp-chk { background: var(--o-inv-bg); color: var(--o-inv-ink); border-color: var(--o-inv-bg); }
+    .flag-svg {
+      display: inline-block;
+      width: 16px;
+      height: 11.5px;
+      border-radius: 2px;
+      vertical-align: -1.5px;
+      margin-right: 4px;
+      box-shadow: 0 0 0 0.5px rgba(128,128,128,0.35);
+      flex-shrink: 0;
+    }
+    .flag-code-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 9px;
+      font-weight: 700;
+      font-family: ui-monospace, monospace;
+      padding: 0 4px;
+      height: 13px;
+      border-radius: 2px;
+      background: var(--o-surface-2);
+      border: 1px solid var(--o-border-strong);
+      color: var(--o-ink-2);
+      vertical-align: 1px;
+      margin-right: 4px;
     }
 
     ::-webkit-scrollbar { width: 6px; height: 6px; }
@@ -595,26 +744,55 @@
   <!-- ════════ PAGE 1: MAIN ════════ -->
   <main id="page-main" class="page">
     <div class="stack">
-      <!-- TOP: Live Network Telemetry -->
-      <section class="telemetry-box">
+      <!-- TOP: Live Network Telemetry (Extended) -->
+      <section id="teleBox" class="telemetry-box" data-expanded="false">
         <div class="telemetry-head">
-          <div class="telemetry-left">
+          <div class="telemetry-left" style="min-width:0; flex:1;">
             <span id="liveDot" class="heart-dot" data-on="false"></span>
-            <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;">Телеметрия сети</span>
-            <span id="telemetryHeadline" class="o-mono" style="font-weight: 700;">—</span>
-            <span id="telemetrySub" class="o-mono o-muted" style="font-size: 12px;">Измерение…</span>
+            <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; flex-shrink:0;">Телеметрия</span>
+            <span id="telemetryHeadline" class="o-mono" style="font-weight: 700; flex-shrink:0;">—</span>
+            <span id="telemetrySub" class="o-mono o-muted" style="font-size: 11.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">Измерение…</span>
           </div>
-          <span id="telemetryActiveTag" class="o-mono o-muted" style="font-size: 11px;">TUN выкл</span>
+          <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
+            <button class="tele-exp-btn" title="Подробности" onclick="toggleTeleDetails()">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+          </div>
         </div>
         <canvas id="pingCanvas" height="84" style="width: 100%; display: block;"></canvas>
+        <div class="tele-foot">
+          <div style="display:flex; align-items:center; gap:6px; min-width:0; overflow:hidden;">
+            <span id="teleExitLoc" class="o-mono" style="color:var(--o-ink-2); flex-shrink:0;">NL</span>
+            <button id="teleIpBtn" class="tele-ip-btn" title="Клик — скрыть / показать IP" onclick="toggleMaskIp()">—</button>
+            <span id="teleActiveRoute" style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">· Основной</span>
+          </div>
+          <div style="display:flex; align-items:center; gap:8px; flex-shrink:0;">
+            <span id="telemetryActiveTag" class="o-mono" style="color:var(--o-ink-2);">00:00:00</span>
+          </div>
+        </div>
+        <div class="tele-details-wrap">
+          <div class="tele-details-inner">
+            <div class="tele-details-grid">
+              <div class="tele-kv"><span class="tele-kv-k">Выходной IP / Локация</span><span id="tdIpLoc" class="tele-kv-v">—</span></div>
+              <div class="tele-kv"><span class="tele-kv-k">Трафик за сессию</span><span id="tdTraffic" class="tele-kv-v">↓ 142.8 МБ · ↑ 18.4 МБ</span></div>
+              <div class="tele-kv"><span class="tele-kv-k">Качество канала</span><span id="tdQuality" class="tele-kv-v">ср. 65 мс · ±4 мс · потери 0%</span></div>
+              <div class="tele-kv"><span class="tele-kv-k">Защита и DNS</span><span id="tdProtect" class="tele-kv-v">DoH 1.1.1.1 · TUN obh0</span></div>
+            </div>
+          </div>
+        </div>
       </section>
 
       <!-- VPN List -->
       <section class="stack" style="gap: 12px;">
         <div class="sec-head">
-          <h2 class="sec-title">Список VPN</h2>
+          <div class="sec-title-wrap">
+            <h2 class="sec-title">Список VPN</h2>
+            <button id="btnPingAll" class="ping-mini-btn" title="Обновить пинг всех">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+            </button>
+          </div>
           <div class="row-actions">
-            <button id="btnPingAll" class="o-btn">Пинг всех</button>
+            <button class="o-btn" onclick="openGroupModal(null)">+ Группа</button>
             <button class="o-btn-inv" onclick="openEditor(null)">+ Добавить VPN</button>
           </div>
         </div>
@@ -627,17 +805,9 @@
   <main id="page-settings" class="page hidden">
     <div class="stack">
       <div class="sec-head" style="padding-bottom: 10px; border-bottom: 1px solid var(--o-border);">
-        <div style="display: flex; align-items: center; gap: 12px;">
-          <button class="o-btn back-btn" onclick="setPage('main')">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M19 12H5M12 19l-7-7 7-7"/>
-            </svg>
-            <span>Назад</span>
-          </button>
-          <div>
-            <h2 class="sec-title" style="font-size: 16px;">Настройки OBHOD</h2>
-            <p class="sec-sub">Поведение при сбоях, тема, сеть, логи и автообновление.</p>
-          </div>
+        <div>
+          <h2 class="sec-title" style="font-size: 16px;">Настройки OBHOD</h2>
+          <p class="sec-sub">Поведение при сбоях, тема, сеть, логи и автообновление.</p>
         </div>
         <button id="btnSaveSettings" class="o-btn-inv" onclick="saveSettings()">Сохранить настройки</button>
       </div>
@@ -885,6 +1055,39 @@
     </div>
   </div>
 
+  <!-- Custom Group Modal -->
+  <div id="groupModalBackdrop" class="modal-backdrop hidden" style="z-index: 55;">
+    <div class="modal" style="max-width: 460px; display: flex; flex-direction: column; gap: 14px;">
+      <div class="modal-head">
+        <strong id="groupModalTitle" style="font-size: 14px;">Новая группа VPN</strong>
+        <button type="button" class="o-btn o-btn-sm" onclick="closeGroupModal()">✕</button>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 5px;">
+        <label class="o-muted" style="font-size: 11px;">Название группы</label>
+        <input id="grpNameInput" class="o-input" placeholder="например: Рабочие · Офис" style="width: 100%;" />
+      </div>
+
+      <div class="setting-row" style="padding: 8px 10px; background: var(--o-surface-2); border: 1px solid var(--o-border); border-radius: 4px;">
+        <div>
+          <div class="setting-label" style="font-size: 12.5px;">Авто выбор (лучший пинг)</div>
+          <div class="setting-desc">Создаёт общий узел urltest для серверов группы (при 2+ серверах)</div>
+        </div>
+        <div id="grpAutoSwitch" class="o-switch" data-on="true"></div>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 6px;">
+        <label class="o-muted" style="font-size: 11px;">Серверы в группе</label>
+        <div id="grpPickList" style="display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow-y: auto;"></div>
+      </div>
+
+      <div style="display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 10px; border-top: 1px solid var(--o-border);">
+        <button type="button" class="o-btn" onclick="closeGroupModal()">Отмена</button>
+        <button type="button" class="o-btn-inv" onclick="saveGroupModal()">Сохранить</button>
+      </div>
+    </div>
+  </div>
+
   <!-- App Picker Modal -->
   <div id="appPickerModal" class="modal-backdrop hidden" style="z-index: 60;">
     <div class="modal" style="max-width: 560px; max-height: 84vh; display: flex; flex-direction: column; gap: 12px;">
@@ -908,7 +1111,8 @@
         <button type="button" class="o-btn" style="flex-shrink: 0;" onclick="pickAppFromFile()">Из файла...</button>
       </div>
 
-      <div id="apList" style="flex: 1; min-height: 240px; max-height: 46vh; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 4px;"></div>
+      <div id="apList" style="flex: 1; min-height: 240px; max-height: 46vh; overflow-y: auto;
+      scrollbar-gutter: stable; display: flex; flex-direction: column; gap: 6px; padding-right: 4px;"></div>
 
       <div style="display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 10px; border-top: 1px solid var(--o-border);">
         <button type="button" class="o-btn" onclick="closeAppPicker()">Отмена</button>
@@ -922,7 +1126,9 @@
 
 <script>
   let state = {
-    version: "3.0.2",
+    version: "3.1.0",
+    custom_groups: [],
+    subscriptions: [],
     vpns: [],
     options: {},
     log_dir: "",
@@ -981,88 +1187,257 @@
     return r.length ? `Только: ${r.slice(0, 4).join(", ")}${r.length > 4 ? " +" + (r.length - 4) : ""}` : "Только указанное (список пуст)";
   }
 
+  let teleMode = "ping";
+  let teleMaskIp = false;
+  const TELE_SAMPLE_MS = 2500;
+  let _teleLastSig = "";
+  let _teleLastArrival = performance.now();
+  let _teleSmoothMax = 120;
+  let _teleSmoothAvg = 0;
+  let _teleRafId = null;
+
+  window.setTeleMode = (m) => {
+    teleMode = m === "speed" ? "speed" : "ping";
+    document.querySelectorAll("#teleModeSeg button").forEach(b => b.classList.toggle("active", b.dataset.tmode === teleMode));
+    renderTelemetry();
+  };
+  window.toggleTeleDetails = () => {
+    const box = document.getElementById("teleBox");
+    box.dataset.expanded = String(box.dataset.expanded !== "true");
+  };
+  window.toggleMaskIp = () => { teleMaskIp = !teleMaskIp; renderTelemetry(); };
+  function _fmtUptime(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    return [Math.floor(s / 3600), Math.floor((s % 3600) / 60), s % 60].map(n => String(n).padStart(2, "0")).join(":");
+  }
+  setInterval(() => {
+    const t = state.telemetry || {};
+    const anyOn = (state.vpns || []).some(v => v.enabled);
+    const tag = document.getElementById("telemetryActiveTag");
+    if (tag && anyOn && t.session_started_at) {
+      const sec = Math.max(0, Math.floor(Date.now() / 1000 - Number(t.session_started_at)));
+      tag.textContent = _fmtUptime(sec);
+    }
+  }, 1000);
+
+  function _notifyTelemetrySample(hist) {
+    const sig = hist.length + ":" + hist.slice(-4).join(",");
+    if (sig !== _teleLastSig) {
+      _teleLastSig = sig;
+      _teleLastArrival = performance.now();
+    }
+  }
+
+  function drawGraph(now) {
+    const cv = document.getElementById("pingCanvas");
+    if (!cv || currentPage !== "main" || document.hidden) return;
+    const ts = typeof now === "number" ? now : performance.now();
+    const t = state.telemetry || {};
+    const dpr = window.devicePixelRatio || 1;
+    const w = cv.clientWidth || 560, h = 84;
+    if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+      cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    }
+    const ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const st = getComputedStyle(document.getElementById("shell"));
+    const ink = st.getPropertyValue("--o-ink").trim() || "#ffffff";
+    const muted = st.getPropertyValue("--o-muted").trim() || "#707070";
+    const grid = st.getPropertyValue("--o-grid").trim() || "#151515";
+    const isLight = ink === "#0e0e0e";
+
+    ctx.strokeStyle = grid;
+    ctx.lineWidth = 1;
+    [0.25, 0.5, 0.75].forEach(f => {
+      const y = Math.round(h * f) + 0.5;
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+    });
+
+    const hist = (t.history || []).filter(v => v != null);
+    if (hist.length < 2) return;
+
+    const targetMax = Math.max(80, ...hist) * 1.18;
+    const targetAvg = t.avg != null ? t.avg : Math.round(hist.reduce((a, b) => a + b, 0) / hist.length);
+    if (_teleSmoothAvg <= 0) {
+      _teleSmoothMax = targetMax;
+      _teleSmoothAvg = targetAvg;
+    } else {
+      _teleSmoothMax += (targetMax - _teleSmoothMax) * 0.08;
+      _teleSmoothAvg += (targetAvg - _teleSmoothAvg) * 0.08;
+    }
+
+    const padL = 6, padR = 10, padTop = 14, padBot = 8;
+    const plotW = w - padL - padR;
+    const plotH = h - padTop - padBot;
+    const valToY = v => h - padBot - Math.max(0, Math.min(1, v / _teleSmoothMax)) * plotH;
+
+    // Smooth 60-FPS sliding progress [0..1] between telemetry ticks
+    const slideT = Math.min(1, Math.max(0, (ts - _teleLastArrival) / TELE_SAMPLE_MS));
+    const prevVal = hist[hist.length - 2];
+    const nextVal = hist[hist.length - 1];
+    const curVal = prevVal + (nextVal - prevVal) * slideT;
+
+    const slots = Math.max(12, Math.min(24, hist.length - 1));
+    const stepX = plotW / Math.max(1, slots - 1);
+    const baseCount = hist.length - 1;
+    const pts = [];
+    for (let i = 0; i < baseCount; i++) {
+      const slotFromRight = (baseCount - 1 - i) + slideT;
+      const x = padL + plotW - slotFromRight * stepX;
+      pts.push({ x, y: valToY(hist[i]) });
+    }
+    pts.push({ x: padL + plotW, y: valToY(curVal) });
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, w, h);
+    ctx.clip();
+
+    const traceSmooth = () => {
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 0; i < pts.length - 1; i++) {
+        const xc = (pts[i].x + pts[i + 1].x) / 2;
+        const yc = (pts[i].y + pts[i + 1].y) / 2;
+        ctx.quadraticCurveTo(pts[i].x, pts[i].y, xc, yc);
+      }
+      const last = pts[pts.length - 1];
+      ctx.lineTo(last.x, last.y);
+    };
+
+    // Dashed average baseline
+    if (_teleSmoothAvg > 0) {
+      const avgY = valToY(_teleSmoothAvg);
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = muted;
+      ctx.globalAlpha = 0.55;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.moveTo(0, avgY); ctx.lineTo(w, avgY); ctx.stroke();
+      ctx.restore();
+    }
+
+    // Soft gradient area fill
+    const grad = ctx.createLinearGradient(0, 0, 0, h);
+    grad.addColorStop(0, isLight ? "rgba(14,14,14,0.20)" : "rgba(255,255,255,0.22)");
+    grad.addColorStop(0.75, isLight ? "rgba(14,14,14,0.04)" : "rgba(255,255,255,0.04)");
+    grad.addColorStop(1, "rgba(255,255,255,0)");
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, h);
+    ctx.lineTo(pts[0].x, pts[0].y);
+    for (let i = 0; i < pts.length - 1; i++) {
+      const xc = (pts[i].x + pts[i + 1].x) / 2;
+      const yc = (pts[i].y + pts[i + 1].y) / 2;
+      ctx.quadraticCurveTo(pts[i].x, pts[i].y, xc, yc);
+    }
+    const last = pts[pts.length - 1];
+    ctx.lineTo(last.x, last.y);
+    ctx.lineTo(last.x, h);
+    ctx.closePath();
+    ctx.fill();
+
+    // Crisp smooth stroke
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 1.9;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    traceSmooth();
+    ctx.stroke();
+
+    // Glowing live endpoint
+    ctx.save();
+    ctx.fillStyle = isLight ? "rgba(14,14,14,0.18)" : "rgba(255,255,255,0.24)";
+    ctx.beginPath(); ctx.arc(last.x, last.y, 6, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = ink;
+    ctx.beginPath(); ctx.arc(last.x, last.y, 2.8, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+
+    // Scale label
+    ctx.fillStyle = muted;
+    ctx.font = "10px monospace";
+    ctx.fillText(`${Math.round(_teleSmoothMax)} ms`, 4, 11);
+    ctx.restore();
+
+    const hl = document.getElementById("telemetryHeadline");
+    if (hl) hl.textContent = `${Math.round(curVal)} мс`;
+  }
+
+  function _startTeleAnimLoop() {
+    if (_teleRafId != null) return;
+    const step = (now) => {
+      if (currentPage === "main" && !document.hidden) {
+        drawGraph(now);
+      }
+      _teleRafId = requestAnimationFrame(step);
+    };
+    _teleRafId = requestAnimationFrame(step);
+  }
+
+  function renderTelemetry() {
+    const t = state.telemetry || {};
+    _notifyTelemetrySample((t.history || []).filter(v => v != null));
+    _startTeleAnimLoop();
+    const activeVpns = (state.vpns || []).filter(v => v.enabled);
+    const anyOn = activeVpns.length > 0;
+    const dot = document.getElementById("liveDot");
+    if (dot) dot.dataset.on = String(anyOn);
+
+    const cur = t.current != null ? t.current : t.latest;
+    document.getElementById("telemetryHeadline").textContent = cur != null ? `${cur} мс` : "—";
+    const subParts = [];
+    if (t.avg != null) subParts.push(`ср. ${t.avg} мс`);
+    if (t.jitter != null) subParts.push(`±${t.jitter} мс`);
+    if (t.loss != null) subParts.push(`потери ${t.loss}%`);
+    if (t.status) subParts.push(t.status);
+    document.getElementById("telemetrySub").textContent = subParts.join(" · ") || "Измерение…";
+
+    const first = activeVpns[0];
+    const isAuto = first && first.is_auto;
+    const rawExitIp = (t.exit_ip || "").trim();
+    const rawExitLoc = (t.exit_loc || "").trim().toUpperCase();
+    const exitIp = rawExitIp || "—";
+    const exitCountry = rawExitLoc || (anyOn ? "VPN" : "NET");
+    const masked = (teleMaskIp && rawExitIp) ? "•••.•••.•••.•••" : exitIp;
+    const strictKs = (state.vpns || []).some(v => !v.enabled && v.kill_switch && v.kill_switch_strict_when_off);
+
+    document.getElementById("teleExitLoc").textContent = exitCountry;
+    document.getElementById("teleIpBtn").textContent = masked;
+    document.getElementById("teleActiveRoute").innerHTML = !anyOn
+      ? (strictKs ? "· Kill Switch активен" : "· трафик напрямую")
+      : (isAuto ? `· ${renderRichLabel(first.group || "Авто выбор")}` : `· ${renderRichLabel(first.name)}${activeVpns.length > 1 ? ` +${activeVpns.length - 1}` : ""}`);
+    const sessionSec = (anyOn && t.session_started_at) ? Math.max(0, Math.floor(Date.now() / 1000 - Number(t.session_started_at))) : 0;
+    document.getElementById("telemetryActiveTag").textContent = anyOn
+      ? (t.session_started_at ? _fmtUptime(sessionSec) : `TUN · активно ${activeVpns.length}`)
+      : (strictKs ? "TUN · KS" : "TUN выкл");
+    document.getElementById("tdIpLoc").textContent = rawExitLoc ? `${masked} · ${rawExitLoc}` : masked;
+    document.getElementById("tdTraffic").textContent = `↓ ${_fmtBytes(t.rx_bytes || 0)} · ↑ ${_fmtBytes(t.tx_bytes || 0)}`;
+    document.getElementById("tdQuality").textContent = `ср. ${t.avg != null ? t.avg : "—"} мс · ±${t.jitter != null ? t.jitter : "—"} мс · потери ${t.loss != null ? t.loss : 0}%`;
+    const anyKs = activeVpns.some(v => v.kill_switch) || strictKs;
+    document.getElementById("tdProtect").textContent = `DoH ${(state.options && state.options.doh_server) || "1.1.1.1"}${anyKs ? " · KS активен" : ""}`;
+
+    drawGraph();
+  }
+
   function renderHeader() {
-    document.getElementById("appVersionBadge").textContent = "v" + (state.version || "3.0.2");
-    document.getElementById("updateCurVer").textContent = "v" + (state.version || "3.0.2");
+    document.getElementById("appVersionBadge").textContent = "v" + (state.version || "3.1.0");
+    document.getElementById("updateCurVer").textContent = "v" + (state.version || "3.1.0");
     const active = state.vpns.filter(v => v.enabled);
     const strictKs = state.vpns.some(v => !v.enabled && v.kill_switch && v.kill_switch_strict_when_off);
     const onBak = active.filter(v => state.overrides && state.overrides[v.id]);
     const n = active.length;
     const verb = (n % 10 === 1 && n % 100 !== 11) ? "Подключен" : "Подключено";
-    document.getElementById("headerSummary").textContent = n
-      ? `${verb} · ${n} VPN (${active.map(v => v.name).join(" + ")})${onBak.length ? " · резерв: " + onBak.length : ""}`
+    document.getElementById("headerSummary").innerHTML = n
+      ? `${verb} · ${n} VPN (${active.map(v => renderRichLabel(v.name)).join(" + ")})${onBak.length ? " · резерв: " + onBak.length : ""}`
       : (strictKs ? "Kill Switch активен" : "Все VPN выключены · трафик идёт напрямую");
-    document.getElementById("telemetryActiveTag").textContent = n
-      ? `TUN obh0 · активно ${n}`
-      : (strictKs ? "TUN obh0 · KS" : "TUN выкл");
     document.getElementById("liveDot").dataset.on = String(n > 0 || strictKs);
 
     const btn = document.getElementById("btnHeaderSettings");
     const inSet = currentPage === "settings";
     btn.className = inSet ? "o-btn-inv" : "o-btn";
     btn.textContent = inSet ? "Главная" : "Настройки";
-  }
-
-  function renderTelemetry() {
-    const t = state.telemetry || {};
-    document.getElementById("telemetryHeadline").textContent = t.current == null ? "—" : `${t.current} мс`;
-    const avg = t.avg == null ? "—" : `${t.avg} мс`;
-    const jit = t.jitter == null ? "—" : `±${t.jitter} мс`;
-    const loss = t.loss == null ? "—" : `${t.loss}%`;
-    document.getElementById("telemetrySub").textContent = `ср. ${avg} · ${jit} · потери ${loss} · ${t.status || "Измерение…"}`;
-    drawGraph();
-  }
-
-  function drawGraph() {
-    const canvas = document.getElementById("pingCanvas");
-    if (!canvas || currentPage !== "main") return;
-    const dpr = window.devicePixelRatio || 1;
-    const w = canvas.clientWidth || 500;
-    const h = 84;
-    canvas.width = w * dpr;
-    canvas.height = h * dpr;
-    const ctx = canvas.getContext("2d");
-    ctx.scale(dpr, dpr);
-
-    const cs = getComputedStyle(shell);
-    const grid = cs.getPropertyValue("--o-grid").trim();
-    const ink = cs.getPropertyValue("--o-ink").trim();
-    const muted = cs.getPropertyValue("--o-muted").trim();
-
-    ctx.clearRect(0, 0, w, h);
-    ctx.strokeStyle = grid;
-    ctx.lineWidth = 1;
-    for (let y = 18; y < h; y += 22) {
-      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
-    }
-
-    const hist = (state.telemetry && state.telemetry.history) || [];
-    const vals = hist.filter(x => x != null);
-    if (!vals.length) return;
-    const maxV = Math.max(50, ...vals) * 1.15;
-    const step = w / Math.max(1, hist.length - 1);
-
-    ctx.strokeStyle = ink;
-    ctx.lineWidth = 1.75;
-    let started = false;
-    let lastPt = null;
-    ctx.beginPath();
-    hist.forEach((v, i) => {
-      if (v == null) { started = false; return; }
-      const x = i * step;
-      const y = h - 10 - (v / maxV) * (h - 22);
-      if (!started) { ctx.moveTo(x, y); started = true; } else { ctx.lineTo(x, y); }
-      lastPt = [x, y];
-    });
-    ctx.stroke();
-
-    if (lastPt) {
-      ctx.fillStyle = ink;
-      ctx.beginPath(); ctx.arc(lastPt[0], lastPt[1], 3, 0, Math.PI * 2); ctx.fill();
-    }
-    ctx.fillStyle = muted;
-    ctx.font = "10px monospace";
-    ctx.fillText(Math.round(maxV) + " ms", 4, 11);
   }
 
   function _statusBadgeHtml(v, activeBak, isBusy) {
@@ -1091,7 +1466,7 @@
     card.dataset.on = String(!!v.enabled);
 
     const nameEl = card.querySelector("[data-role='name']");
-    if (nameEl) nameEl.textContent = v.name;
+    if (nameEl) nameEl.innerHTML = renderRichLabel(v.name);
     const protoEl = card.querySelector("[data-role='proto']");
     if (protoEl) protoEl.textContent = v.proto;
     const modeEl = card.querySelector("[data-role='mode']");
@@ -1132,119 +1507,311 @@
     }
   }
 
+  const collapsedSubs = new Set();
+  const expandedSubLists = new Set();
+  let openSubMenuUrl = null;
+  let editingGroupKey = null;
+  let _lastListSig = "";
+
+  document.addEventListener("click", () => {
+    if (openSubMenuUrl) {
+      openSubMenuUrl = null;
+      document.querySelectorAll(".sub-menu").forEach(m => m.classList.add("hidden"));
+    }
+  });
+
+  function _fmtBytes(bytes) {
+    const b = Number(bytes) || 0;
+    if (b >= 1024 ** 3) return (b / (1024 ** 3)).toFixed(1) + " ГБ";
+    if (b >= 1024 ** 2) return (b / (1024 ** 2)).toFixed(0) + " МБ";
+    if (b >= 1024) return (b / 1024).toFixed(0) + " КБ";
+    return b + " Б";
+  }
+  function _fmtDaysLeft(expireTs) {
+    if (!expireTs) return "";
+    const diff = Number(expireTs) - Math.floor(Date.now() / 1000);
+    if (diff <= 0) return "истёк";
+    const days = Math.floor(diff / 86400);
+    if (days >= 1) return `${days} дн.`;
+    return `${Math.max(1, Math.floor(diff / 3600))} ч.`;
+  }
+  function _shortProto(proto) {
+    if (!proto) return "VPN";
+    const p = String(proto);
+    if (p === "VLESS XHTTP") return "XHTTP";
+    if (p === "VLESS Reality") return "Reality";
+    if (p === "Авто выбор") return "AUTO";
+    return p;
+  }
+
+  const _ICO_CHEVRON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>`;
+  const _ICO_MORE = `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>`;
+  const _ICO_SLIDERS = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>`;
+  const _ICO_AUTO = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`;
+
+  window.openGroupModal = (groupKey) => {
+    editingGroupKey = groupKey || null;
+    const isEdit = !!editingGroupKey;
+    const grpMeta = (state.custom_groups || []).find(g => g.id === editingGroupKey);
+    document.getElementById("groupModalTitle").textContent = isEdit ? "Настройка группы" : "Новая группа VPN";
+    document.getElementById("grpNameInput").value = grpMeta ? grpMeta.name : "";
+    document.getElementById("grpAutoSwitch").dataset.on = String(grpMeta ? !!grpMeta.auto_select : true);
+    const pickList = document.getElementById("grpPickList");
+    const candidates = state.vpns.filter(v => !v.is_auto && (!v.sub_url || v.sub_url === editingGroupKey || !v.sub_url.startsWith("https://")));
+    pickList.innerHTML = candidates.length ? candidates.map(v => {
+      const checked = isEdit && v.sub_url === editingGroupKey;
+      return `<div class="grp-pick-item" data-pick-id="${escapeHtml(v.id)}" data-checked="${checked}">
+        <div style="display:flex; align-items:center; gap:8px; min-width:0;">
+          <span class="grp-chk">${checked ? "✓" : ""}</span>
+          <span style="font-size:12.5px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${renderRichLabel(v.name)}</span>
+        </div>
+        <span class="sub-tag">${escapeHtml(_shortProto(v.proto))}</span>
+      </div>`;
+    }).join("") : `<div class="o-muted" style="font-size:12px; padding:8px;">Нет доступных ручных VPN.</div>`;
+    pickList.querySelectorAll(".grp-pick-item").forEach(el => {
+      el.addEventListener("click", () => {
+        const next = el.dataset.checked !== "true";
+        el.dataset.checked = String(next);
+        el.querySelector(".grp-chk").textContent = next ? "✓" : "";
+      });
+    });
+    document.getElementById("groupModalBackdrop").classList.remove("hidden");
+  };
+  document.getElementById("grpAutoSwitch").addEventListener("click", function () {
+    this.dataset.on = String(this.dataset.on !== "true");
+  });
+  window.closeGroupModal = () => { document.getElementById("groupModalBackdrop").classList.add("hidden"); editingGroupKey = null; };
+  window.saveGroupModal = async () => {
+    const name = document.getElementById("grpNameInput").value.trim();
+    if (!name) { showToast("Введи название группы"); return; }
+    const autoSel = document.getElementById("grpAutoSwitch").dataset.on === "true";
+    const memberIds = Array.from(document.querySelectorAll("#grpPickList .grp-pick-item[data-checked='true']")).map(el => el.dataset.pickId);
+    if (!api()) return;
+    const res = await api().save_custom_group({ id: editingGroupKey, name, auto_select: autoSel, member_ids: memberIds });
+    if (res && res.error) { showToast(res.error); return; }
+    const wasEdit = !!editingGroupKey;
+    closeGroupModal();
+    showToast(wasEdit ? `Группа «${name}» обновлена` : `Группа «${name}» создана`);
+    await refreshState();
+  };
+
+  async function _handleToggleVpn(vpnId, onAfter) {
+    if (!api() || busyVpns.has(vpnId)) return;
+    const cur = state.vpns.find(x => x.id === vpnId);
+    if (!cur) return;
+    const prevEnabled = !!cur.enabled, nextEnabled = !prevEnabled;
+    cur.enabled = nextEnabled; busyVpns.add(vpnId); onAfter(cur); renderHeader(); renderTelemetry();
+    try {
+      const res = await api().toggle_vpn(vpnId, nextEnabled);
+      busyVpns.delete(vpnId);
+      if (res && (res.ok === false || res.error)) {
+        cur.enabled = prevEnabled;
+        showToast(res.error || "Не удалось переключить VPN");
+      } else {
+        cur.enabled = (res && res.enabled !== undefined) ? !!res.enabled : nextEnabled;
+        if (res && res.overrides) state.overrides = res.overrides;
+      }
+    } catch { busyVpns.delete(vpnId); cur.enabled = prevEnabled; }
+    onAfter(cur); renderHeader(); renderTelemetry();
+  }
+
+  function _buildVpnCard(v, byId) {
+    const vpnId = v.id;
+    const card = document.createElement("div");
+    card.className = "vpn-card"; card.dataset.vpnId = vpnId; card.dataset.on = String(!!v.enabled);
+    card.innerHTML = `
+      <div class="vpn-top">
+        <div class="vpn-meta">
+          <div class="vpn-title-row"><span class="vpn-name" data-role="name"></span><span class="badge" data-role="proto"></span><span class="badge" data-role="mode"></span><span data-role="status"></span></div>
+          <div class="o-ink-2" style="font-size: 12px;" data-role="summary"></div>
+          <div class="o-muted o-mono" style="font-size: 11px;" data-role="host"></div>
+        </div>
+        <div class="vpn-right"><span class="o-mono" style="font-size: 12px;" data-role="rtt">—</span><div class="o-switch" data-on="${!!v.enabled}" data-toggle="${vpnId}"></div></div>
+      </div>
+      <div class="vpn-bottom">
+        <div class="backup-row"><span class="o-muted" style="font-size: 11px; flex-shrink: 0;">Резервный:</span><select class="o-input" data-backup="${vpnId}"></select></div>
+        <div class="row-actions"><button class="o-btn" data-edit="${vpnId}">Изменить</button><button class="o-btn o-muted" data-del="${vpnId}">Удалить</button></div>
+      </div>`;
+    _updateVpnCard(card, v, byId);
+    card.querySelector(`[data-toggle="${vpnId}"]`).addEventListener("click", () => _handleToggleVpn(vpnId, cur => _updateVpnCard(card, cur, Object.fromEntries(state.vpns.map(x => [x.id, x])))));
+    card.querySelector(`[data-backup="${vpnId}"]`).addEventListener("change", async e => { if (!api()) return; const cur = state.vpns.find(x => x.id === vpnId); if (cur) { cur.backup_id = e.target.value; _updateVpnCard(card, cur, Object.fromEntries(state.vpns.map(x => [x.id, x]))); } await api().set_backup(vpnId, e.target.value); });
+    card.querySelector(`[data-edit="${vpnId}"]`).addEventListener("click", () => openEditor(vpnId));
+    card.querySelector(`[data-del="${vpnId}"]`).addEventListener("click", async () => { if (!api()) return; await api().delete_vpn(vpnId); await refreshState(); });
+    return card;
+  }
+
+  function _updateSubRow(row, v, realCount) {
+    row.dataset.on = String(!!v.enabled);
+    const sw = row.querySelector("[data-sub-toggle]");
+    if (sw) { sw.dataset.on = String(!!v.enabled); sw.dataset.busy = String(busyVpns.has(v.id)); }
+    const pingEl = row.querySelector("[data-role='rtt']");
+    if (pingEl) pingEl.textContent = v.rtt != null ? `${v.rtt} мс` : "—";
+    const badgesEl = row.querySelector("[data-role='badges']");
+    if (badgesEl) {
+      const parts = [];
+      if (!v.is_auto) parts.push(`<span class="sub-tag">${escapeHtml(_shortProto(v.proto))}</span>`);
+      if (v.mode === "only") parts.push(`<span class="sub-tag">Только</span>`);
+      else if (v.mode === "except") parts.push(`<span class="sub-tag">Кроме</span>`);
+      if (v.kill_switch) {
+        const locked = !v.enabled && v.kill_switch_strict_when_off;
+        parts.push(`<span class="sub-tag ${locked ? 'sub-tag-inv' : ''}">${locked ? 'KS БЛОК' : 'KS'}</span>`);
+      }
+      badgesEl.innerHTML = parts.join("");
+    }
+    const subEl = row.querySelector("[data-role='sub']");
+    if (subEl && v.is_auto) subEl.textContent = `Лучший пинг · ${realCount} узлов`;
+    const grp = row.closest(".sub-group");
+    if (grp) {
+      const subUrl = grp.dataset.subUrl;
+      const onCnt = state.vpns.filter(x => x.sub_url === subUrl && x.enabled).length;
+      grp.dataset.hasActive = String(onCnt > 0);
+      const pill = grp.querySelector("[data-role='sub-active-pill']");
+      if (pill) { pill.classList.toggle("hidden", onCnt === 0); pill.textContent = onCnt > 1 ? `ВКЛ · ${onCnt}` : "ВКЛ"; }
+    }
+  }
+
+  function _buildSubRow(v, realCount) {
+    const row = document.createElement("div");
+    row.className = v.is_auto ? "sub-auto-row" : "sub-node-row";
+    row.dataset.subNodeId = v.id; row.dataset.on = String(!!v.enabled);
+    row.innerHTML = `
+      <div class="sub-node-left">
+        ${v.is_auto ? `<span style="color: var(--o-ink); display:inline-flex; flex-shrink:0;">${_ICO_AUTO}</span>` : ""}
+        <div class="sub-node-text">
+          <div class="sub-node-name-row"><span class="sub-node-name">${renderRichLabel(v.name)}</span><span style="display:inline-flex; gap:4px; align-items:center;" data-role="badges"></span></div>
+          ${v.is_auto ? `<div class="sub-node-sub" data-role="sub"></div>` : ""}
+        </div>
+      </div>
+      <div class="sub-node-right">
+        <span class="sub-ping" data-role="rtt">—</span>
+        <button class="sub-icon-btn" title="Настройки" data-edit="${v.id}">${_ICO_SLIDERS}</button>
+        <div class="o-switch" data-on="${!!v.enabled}" data-sub-toggle="${v.id}"></div>
+      </div>`;
+    _updateSubRow(row, v, realCount);
+    row.querySelector("[data-sub-toggle]").addEventListener("click", () => _handleToggleVpn(v.id, cur => _updateSubRow(row, cur, realCount)));
+    row.querySelector(`[data-edit="${v.id}"]`).addEventListener("click", () => openEditor(v.id));
+    return row;
+  }
+
   function renderVpnList() {
     const list = document.getElementById("vpnList");
-    if (!state.vpns.length) {
-      list.innerHTML = `<div class="telemetry-box" style="text-align: center; padding: 32px; color: var(--o-muted);">VPN пока не добавлены. Нажми «+ Добавить VPN», чтобы вставить ссылку, подписку или конфиг.</div>`;
-      return;
-    }
-
     const byId = Object.fromEntries(state.vpns.map(v => [v.id, v]));
-    const existingCards = Array.from(list.querySelectorAll(":scope > .vpn-card[data-vpn-id]"));
-    const sameOrder =
-      existingCards.length === state.vpns.length &&
-      existingCards.every((el, idx) => el.dataset.vpnId === state.vpns[idx].id);
-
-    if (sameOrder) {
-      state.vpns.forEach((v, idx) => _updateVpnCard(existingCards[idx], v, byId));
+    const subsByUrl = Object.fromEntries((state.subscriptions || []).map(s => [s.url, s]));
+    const customById = Object.fromEntries((state.custom_groups || []).map(g => [g.id, g]));
+    const sig = state.vpns.map(v => `${v.id}:${v.sub_url || ""}:${v.is_auto ? 1 : 0}`).join("|")
+      + "::" + (state.subscriptions || []).map(s => `${s.url}:${s.updated_at || 0}`).join("|")
+      + "::" + (state.custom_groups || []).map(g => `${g.id}:${g.name}:${g.auto_select}`).join("|")
+      + "::" + Array.from(expandedSubLists).sort().join(",");
+    if (sig === _lastListSig) {
+      list.querySelectorAll(".vpn-card[data-vpn-id]").forEach(c => { const v = byId[c.dataset.vpnId]; if (v) _updateVpnCard(c, v, byId); });
+      list.querySelectorAll("[data-sub-node-id]").forEach(r => { const v = byId[r.dataset.subNodeId]; if (v) _updateSubRow(r, v, state.vpns.filter(x => x.sub_url === v.sub_url && !x.is_auto).length); });
       return;
     }
-
+    _lastListSig = sig;
     list.innerHTML = "";
-    state.vpns.forEach(v => {
-      const vpnId = v.id;
-      const card = document.createElement("div");
-      card.className = "vpn-card";
-      card.dataset.vpnId = vpnId;
-      card.dataset.on = String(!!v.enabled);
-      card.innerHTML = `
-        <div class="vpn-top">
-          <div class="vpn-meta">
-            <div class="vpn-title-row">
-              <span class="vpn-name" data-role="name"></span>
-              <span class="badge" data-role="proto"></span>
-              <span class="badge" data-role="mode"></span>
-              <span data-role="status"></span>
+    const standalone = state.vpns.filter(v => !v.sub_url);
+    const groupOrder = [], groupsMap = {};
+    (state.custom_groups || []).forEach(g => { groupsMap[g.id] = []; groupOrder.push(g.id); });
+    state.vpns.forEach(v => { if (!v.sub_url) return; if (!groupsMap[v.sub_url]) { groupsMap[v.sub_url] = []; groupOrder.push(v.sub_url); } groupsMap[v.sub_url].push(v); });
+    standalone.forEach(v => list.appendChild(_buildVpnCard(v, byId)));
+
+    groupOrder.forEach(groupKey => {
+      const members = groupsMap[groupKey] || [];
+      const isCustom = !!customById[groupKey];
+      const autoNode = members.find(m => m.is_auto);
+      const realNodes = members.filter(m => !m.is_auto);
+      const realCount = realNodes.length;
+      const activeCount = members.filter(m => m.enabled).length;
+      const meta = isCustom ? customById[groupKey] : (subsByUrl[groupKey] || {});
+      const title = meta.name || (members[0] && members[0].group) || "Группа";
+      const intervalH = meta.auto_update_hours || 24;
+      const usedBytes = (Number(meta.upload) || 0) + (Number(meta.download) || 0);
+      const totalBytes = Number(meta.total) || 0;
+      const daysText = isCustom ? "" : _fmtDaysLeft(meta.expire);
+      const trafficText = (!isCustom && (usedBytes > 0 || totalBytes > 0)) ? `${_fmtBytes(usedBytes)} / ${totalBytes > 0 ? _fmtBytes(totalBytes) : "∞"}` : "";
+      const srvWord = realCount === 1 ? "сервер" : (realCount >= 2 && realCount <= 4 ? "сервера" : "серверов");
+      const metaParts = isCustom ? [`${realCount} ${srvWord}`, "своя группа"] : [`${realCount} ${srvWord}`, trafficText, daysText].filter(Boolean);
+
+      const grp = document.createElement("div");
+      grp.className = "sub-group"; grp.dataset.subUrl = groupKey;
+      grp.dataset.collapsed = String(collapsedSubs.has(groupKey));
+      grp.dataset.hasActive = String(activeCount > 0);
+
+      const menuItems = isCustom ? [
+        `<button class="sub-menu-item" data-sub-ping><span>Пинг группы</span></button>`,
+        `<button class="sub-menu-item" data-grp-edit><span>Настроить группу</span></button>`,
+        `<div class="sub-menu-sep"></div>`,
+        `<button class="sub-menu-item" data-grp-ungroup><span>Расформировать (оставить VPN)</span></button>`,
+        `<button class="sub-menu-item" data-sub-del><span>Удалить группу и VPN</span></button>`,
+      ].join("") : [
+        `<button class="sub-menu-item" data-sub-refresh><span>Обновить подписку</span></button>`,
+        `<button class="sub-menu-item" data-sub-ping><span>Пинг группы</span></button>`,
+        `<div class="sub-menu-sep"></div>`,
+        meta.announce_url ? `<button class="sub-menu-item" data-sub-open="${escapeHtml(meta.announce_url)}"><span>Личный кабинет</span><span class="o-muted">↗</span></button>` : "",
+        meta.support_url ? `<button class="sub-menu-item" data-sub-open="${escapeHtml(meta.support_url)}"><span>Поддержка</span><span class="o-muted">↗</span></button>` : "",
+        `<div class="sub-menu-sep"></div>`,
+        `<div class="sub-menu-item muted-info">Автообновление: раз в ${intervalH} ч.</div>`,
+        `<button class="sub-menu-item" data-sub-del><span>Удалить подписку</span></button>`,
+      ].filter(Boolean).join("");
+
+      grp.innerHTML = `
+        <div class="sub-head">
+          <div class="sub-head-left">
+            <span class="sub-chevron">${_ICO_CHEVRON}</span>
+            <div class="sub-head-text">
+              <div class="sub-title-row">
+                <span class="sub-title">${renderRichLabel(title)}</span>
+                <span class="sub-active-pill ${activeCount === 0 ? 'hidden' : ''}" data-role="sub-active-pill">${activeCount > 1 ? 'ВКЛ · ' + activeCount : 'ВКЛ'}</span>
+              </div>
+              <div class="sub-meta-line o-mono">${escapeHtml(metaParts.join(" · "))}</div>
             </div>
-            <div class="o-ink-2" style="font-size: 12px;" data-role="summary"></div>
-            <div class="o-muted o-mono" style="font-size: 11px;" data-role="host"></div>
           </div>
-          <div class="vpn-right">
-            <span class="o-mono" style="font-size: 12px;" data-role="rtt">—</span>
-            <div class="o-switch" data-on="${!!v.enabled}" data-toggle="${vpnId}"></div>
+          <div class="sub-actions">
+            <button class="sub-icon-btn" title="Меню группы" data-sub-more>${_ICO_MORE}</button>
+            <div class="sub-menu hidden" data-sub-menu>${menuItems}</div>
           </div>
         </div>
+        <div class="sub-collapse-wrap"><div class="sub-collapse-inner"><div class="sub-body"></div></div></div>`;
 
-        <div class="vpn-bottom">
-          <div class="backup-row">
-            <span class="o-muted" style="font-size: 11px; flex-shrink: 0;">Резервный:</span>
-            <select class="o-input" data-backup="${vpnId}"></select>
-          </div>
-          <div class="row-actions">
-            <button class="o-btn" data-edit="${vpnId}">Изменить</button>
-            <button class="o-btn o-muted" data-del="${vpnId}">Удалить</button>
-          </div>
-        </div>
-      `;
-
-      _updateVpnCard(card, v, byId);
-
-      card.querySelector(`[data-toggle="${vpnId}"]`).addEventListener("click", async () => {
-        if (!api() || busyVpns.has(vpnId)) return;
-        const cur = state.vpns.find(x => x.id === vpnId);
-        if (!cur) return;
-        const prevEnabled = !!cur.enabled;
-        const nextEnabled = !prevEnabled;
-
-        // Optimistic immediate UI update so switch animates smoothly right away
-        cur.enabled = nextEnabled;
-        busyVpns.add(vpnId);
-        _updateVpnCard(card, cur, Object.fromEntries(state.vpns.map(x => [x.id, x])));
-        renderHeader();
-
-        try {
-          const res = await api().toggle_vpn(vpnId, nextEnabled);
-          busyVpns.delete(vpnId);
-          if (!res || res.ok === false || res.error) {
-            cur.enabled = prevEnabled;
-            if (res && res.error) showToast(res.error);
-          } else {
-            cur.enabled = res.enabled !== undefined ? !!res.enabled : nextEnabled;
-            if (res.overrides) state.overrides = res.overrides;
-          }
-        } catch (err) {
-          busyVpns.delete(vpnId);
-          cur.enabled = prevEnabled;
-          showToast(String(err || "Ошибка переключения VPN"));
-        }
-        _updateVpnCard(card, cur, Object.fromEntries(state.vpns.map(x => [x.id, x])));
-        renderHeader();
+      grp.querySelector(".sub-head").addEventListener("click", e => {
+        if (e.target.closest(".sub-actions")) return;
+        const nowCol = !collapsedSubs.has(groupKey);
+        if (nowCol) collapsedSubs.add(groupKey); else collapsedSubs.delete(groupKey);
+        grp.dataset.collapsed = String(nowCol);
       });
-
-      card.querySelector(`[data-backup="${vpnId}"]`).addEventListener("change", async e => {
-        if (!api()) return;
-        const cur = state.vpns.find(x => x.id === vpnId);
-        const nextBak = e.target.value;
-        if (cur) {
-          cur.backup_id = nextBak;
-          _updateVpnCard(card, cur, Object.fromEntries(state.vpns.map(x => [x.id, x])));
-        }
-        const res = await api().set_backup(vpnId, nextBak);
-        if (res && res.error) {
-          showToast(res.error);
-          await refreshState();
-        }
+      const menuEl = grp.querySelector("[data-sub-menu]");
+      grp.querySelector("[data-sub-more]").addEventListener("click", e => {
+        e.stopPropagation();
+        const willOpen = menuEl.classList.contains("hidden");
+        document.querySelectorAll(".sub-menu").forEach(m => m.classList.add("hidden"));
+        if (willOpen) { menuEl.classList.remove("hidden"); openSubMenuUrl = groupKey; } else { openSubMenuUrl = null; }
       });
+      const refBtn = grp.querySelector("[data-sub-refresh]");
+      if (refBtn) refBtn.addEventListener("click", async e => { e.stopPropagation(); menuEl.classList.add("hidden"); const res = await api().refresh_subscription(groupKey); showToast(`Обновлено: ${res.count} серверов`); await refreshState(); });
+      grp.querySelector("[data-sub-ping]").addEventListener("click", async e => { e.stopPropagation(); menuEl.classList.add("hidden"); const res = await api().ping_group(groupKey); if (res && res.latencies) { state.vpns.forEach(v => { if (Object.prototype.hasOwnProperty.call(res.latencies, v.id)) v.rtt = res.latencies[v.id]; }); renderVpnList(); } });
+      const editBtn = grp.querySelector("[data-grp-edit]");
+      if (editBtn) editBtn.addEventListener("click", e => { e.stopPropagation(); menuEl.classList.add("hidden"); openGroupModal(groupKey); });
+      const ungrpBtn = grp.querySelector("[data-grp-ungroup]");
+      if (ungrpBtn) ungrpBtn.addEventListener("click", async e => { e.stopPropagation(); menuEl.classList.add("hidden"); await api().delete_custom_group(groupKey, false); await refreshState(); });
+      grp.querySelector("[data-sub-del]").addEventListener("click", async e => { e.stopPropagation(); menuEl.classList.add("hidden"); if (isCustom) await api().delete_custom_group(groupKey, true); else await api().delete_subscription(groupKey); await refreshState(); });
+      grp.querySelectorAll("[data-sub-open]").forEach(b => b.addEventListener("click", e => { e.stopPropagation(); menuEl.classList.add("hidden"); api().open_url(b.dataset.subOpen); }));
 
-      card.querySelector(`[data-edit="${vpnId}"]`).addEventListener("click", () => openEditor(vpnId));
-      card.querySelector(`[data-del="${vpnId}"]`).addEventListener("click", async () => {
-        if (!api()) return;
-        const res = await api().delete_vpn(vpnId);
-        if (res && res.error) showToast(res.error);
-        await refreshState();
-      });
-
-      list.appendChild(card);
+      const body = grp.querySelector(".sub-body");
+      if (autoNode) body.appendChild(_buildSubRow(autoNode, realCount));
+      if (!realNodes.length) {
+        body.innerHTML += `<div class="o-muted" style="font-size:12px; padding:12px 14px;">Группа пуста — нажми «⋮ → Настроить группу».</div>`;
+      } else {
+        const showAll = expandedSubLists.has(groupKey) || realNodes.length <= 4;
+        (showAll ? realNodes : realNodes.slice(0, 4)).forEach(v => body.appendChild(_buildSubRow(v, realCount)));
+        if (realNodes.length > 4) {
+          const btn = document.createElement("button");
+          btn.className = "sub-footer-toggle";
+          btn.textContent = showAll ? "Свернуть список" : `Показать все ${realNodes.length} серверов`;
+          btn.addEventListener("click", () => { if (expandedSubLists.has(groupKey)) expandedSubLists.delete(groupKey); else expandedSubLists.add(groupKey); renderVpnList(); });
+          body.appendChild(btn);
+        }
+      }
+      list.appendChild(grp);
     });
   }
 
@@ -1287,6 +1854,79 @@
   function escapeHtml(s) {
     return String(s == null ? "" : s)
       .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  // Inline SVG country flags so Windows (where Segoe UI Emoji omits flag glyphs) renders crisp flags!
+  const _FLAG_HORIZ = {
+    NL: ["#AE1C28", "#FFFFFF", "#21468B"],
+    DE: ["#141414", "#DD0000", "#FFCE00"],
+    RU: ["#FFFFFF", "#0039A6", "#D52B1E"],
+    AT: ["#ED2939", "#FFFFFF", "#ED2939"],
+    PL: ["#FFFFFF", "#DC143C"],
+    UA: ["#0057B7", "#FFD700"],
+    EE: ["#0072CE", "#141414", "#FFFFFF"],
+    LV: ["#9E3039", "#FFFFFF", "#9E3039"],
+    LT: ["#FDB913", "#006A44", "#C1272D"],
+    BG: ["#FFFFFF", "#00966E", "#D62612"],
+    AM: ["#D90012", "#0033A0", "#F2A800"],
+    HU: ["#CE2939", "#FFFFFF", "#477050"],
+    LU: ["#EF3340", "#FFFFFF", "#00A3E0"],
+    IN: ["#FF9933", "#FFFFFF", "#138808"],
+    SG: ["#EF3340", "#FFFFFF"],
+  };
+  const _FLAG_VERT = {
+    FR: ["#002395", "#FFFFFF", "#ED2939"],
+    IT: ["#009246", "#FFFFFF", "#CE2B37"],
+    BE: ["#141414", "#FDDA24", "#EF3340"],
+    IE: ["#169B62", "#FFFFFF", "#FF883E"],
+    RO: ["#002B7F", "#FCD116", "#CE1126"],
+    MD: ["#0046AE", "#FFD200", "#CC092F"],
+    CA: ["#D80621", "#FFFFFF", "#D80621"],
+  };
+  const _FLAG_CUSTOM = {
+    US: `<rect width="24" height="16" fill="#B22234"/><path d="M0,2.5h24M0,5.5h24M0,8.5h24M0,11.5h24M0,14.5h24" stroke="#FFF" stroke-width="1.3"/><rect width="10.5" height="8.5" fill="#3C3B6E"/>`,
+    GB: `<rect width="24" height="16" fill="#012169"/><path d="M0,0L24,16M24,0L0,16" stroke="#FFF" stroke-width="3"/><path d="M0,0L24,16M24,0L0,16" stroke="#C8102E" stroke-width="1.4"/><path d="M12,0V16M0,8H24" stroke="#FFF" stroke-width="4.4"/><path d="M12,0V16M0,8H24" stroke="#C8102E" stroke-width="2.4"/>`,
+    FI: `<rect width="24" height="16" fill="#FFFFFF"/><path d="M8,0V16M0,8H24" stroke="#003580" stroke-width="3.6"/>`,
+    SE: `<rect width="24" height="16" fill="#006AA7"/><path d="M8,0V16M0,8H24" stroke="#FECC00" stroke-width="3.2"/>`,
+    NO: `<rect width="24" height="16" fill="#BA0C2F"/><path d="M8,0V16M0,8H24" stroke="#FFF" stroke-width="4"/><path d="M8,0V16M0,8H24" stroke="#00205B" stroke-width="2"/>`,
+    DK: `<rect width="24" height="16" fill="#C8102E"/><path d="M8,0V16M0,8H24" stroke="#FFF" stroke-width="2.6"/>`,
+    CH: `<rect width="24" height="16" fill="#D52B1E"/><path d="M12,3.5V12.5M7.5,8H16.5" stroke="#FFF" stroke-width="2.8"/>`,
+    CZ: `<rect width="24" height="8" fill="#FFF"/><rect y="8" width="24" height="8" fill="#D7141A"/><polygon points="0,0 11,8 0,16" fill="#11457E"/>`,
+    ES: `<rect width="24" height="16" fill="#AA151B"/><rect y="4" width="24" height="8" fill="#F1BF00"/>`,
+    PT: `<rect width="9.5" height="16" fill="#006600"/><rect x="9.5" width="14.5" height="16" fill="#FF0000"/><circle cx="9.5" cy="8" r="2.6" fill="#FFCC00"/>`,
+    JP: `<rect width="24" height="16" fill="#FFFFFF"/><circle cx="12" cy="8" r="4.5" fill="#BC002D"/>`,
+    KR: `<rect width="24" height="16" fill="#FFFFFF"/><circle cx="12" cy="8" r="4" fill="#CD2E3A"/><path d="M8,8a4,4 0 0,0 8,0a2,2 0 0,1 -4,0a2,2 0 0,0 -4,0" fill="#0047A0"/>`,
+    TR: `<rect width="24" height="16" fill="#E30A17"/><circle cx="10.2" cy="8" r="4" fill="#FFF"/><circle cx="11.3" cy="8" r="3.2" fill="#E30A17"/><circle cx="14.6" cy="8" r="1.3" fill="#FFF"/>`,
+    KZ: `<rect width="24" height="16" fill="#00AFCA"/><circle cx="12" cy="8" r="3.2" fill="#FEC50C"/>`,
+    AE: `<rect width="24" height="5.3" fill="#00732F"/><rect y="5.3" width="24" height="5.4" fill="#FFF"/><rect y="10.7" width="24" height="5.3" fill="#141414"/><rect width="6.5" height="16" fill="#FF0000"/>`,
+    IL: `<rect width="24" height="16" fill="#FFF"/><rect y="2" width="24" height="2" fill="#0038B8"/><rect y="12" width="24" height="2" fill="#0038B8"/><circle cx="12" cy="8" r="2.2" fill="none" stroke="#0038B8" stroke-width="1"/>`,
+    HK: `<rect width="24" height="16" fill="#DE2910"/><circle cx="12" cy="8" r="3.2" fill="#FFF"/>`,
+    BR: `<rect width="24" height="16" fill="#009C3B"/><polygon points="12,2.5 21,8 12,13.5 3,8" fill="#FFDF00"/><circle cx="12" cy="8" r="2.7" fill="#002776"/>`,
+    AU: `<rect width="24" height="16" fill="#00008B"/><rect width="10" height="7" fill="#012169"/><path d="M5,0V7M0,3.5H10" stroke="#FFF" stroke-width="1.6"/><path d="M5,0V7M0,3.5H10" stroke="#C8102E" stroke-width="0.9"/><circle cx="18" cy="11" r="1.2" fill="#FFF"/><circle cx="18" cy="5" r="1" fill="#FFF"/>`,
+    GE: `<rect width="24" height="16" fill="#FFF"/><path d="M12,0V16M0,8H24" stroke="#FF0000" stroke-width="3.2"/>`,
+  };
+  function _flagSvg(cc) {
+    let body = _FLAG_CUSTOM[cc];
+    if (!body && _FLAG_HORIZ[cc]) {
+      const cols = _FLAG_HORIZ[cc];
+      const sh = 16 / cols.length;
+      body = cols.map((c, i) => `<rect y="${(i * sh).toFixed(2)}" width="24" height="${(sh + 0.2).toFixed(2)}" fill="${c}"/>`).join("");
+    }
+    if (!body && _FLAG_VERT[cc]) {
+      const cols = _FLAG_VERT[cc];
+      const sw = 24 / cols.length;
+      body = cols.map((c, i) => `<rect x="${(i * sw).toFixed(2)}" width="${(sw + 0.2).toFixed(2)}" height="16" fill="${c}"/>`).join("");
+    }
+    if (!body) return `<span class="flag-code-badge">${cc}</span>`;
+    return `<svg class="flag-svg" viewBox="0 0 24 16" aria-label="${cc}">${body}</svg>`;
+  }
+  function renderRichLabel(s) {
+    const safe = escapeHtml(s);
+    return safe.replace(/[\u{1F1E6}-\u{1F1FF}]{2}/gu, (pair) => {
+      const cps = Array.from(pair, ch => ch.codePointAt(0) - 0x1F1E6 + 65);
+      const cc = String.fromCharCode(cps[0], cps[1]);
+      return _flagSvg(cc);
+    });
   }
 
   async function refreshState() {
@@ -1433,7 +2073,7 @@
     if (!api()) return;
     const btn = document.getElementById("btnPingAll");
     btn.disabled = true;
-    btn.textContent = "Пинг…";
+    btn.classList.add("spinning");
     try {
       const res = await api().ping_all();
       if (res && res.latencies) {
@@ -1448,7 +2088,7 @@
       }
     } finally {
       btn.disabled = false;
-      btn.textContent = "Пинг всех";
+      btn.classList.remove("spinning");
     }
   });
 

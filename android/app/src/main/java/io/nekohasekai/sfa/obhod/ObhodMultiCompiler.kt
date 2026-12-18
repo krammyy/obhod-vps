@@ -45,10 +45,36 @@ object ObhodMultiCompiler {
         fun ensureOutbound(vpn: ObhodVpn): String {
             val baseTag = "vpn_${vpn.id}"
             if (!addedTags.contains(baseTag)) {
-                val (_, outs) = ObhodProtocolParser.buildOutboundsForVpn(vpn, baseTag)
-                outs.forEach { out ->
-                    val t = out.optString("tag")
-                    if (addedTags.add(t)) outbounds.put(out)
+                if (vpn.isAutoSelect && vpn.subUrl.isNotBlank()) {
+                    val siblings = vpns.filter { !it.isAutoSelect && it.subUrl == vpn.subUrl }
+                    val memberTags = mutableListOf<String>()
+                    siblings.forEach { sib ->
+                        runCatching {
+                            val sibTag = ensureOutbound(sib)
+                            memberTags.add(sibTag)
+                        }
+                    }
+                    require(memberTags.isNotEmpty()) { "В группе подписки нет доступных серверов" }
+                    if (addedTags.add(baseTag)) {
+                        outbounds.put(
+                            JSONObject().apply {
+                                put("type", "urltest")
+                                put("tag", baseTag)
+                                put("outbounds", JSONArray(memberTags))
+                                put("url", "https://www.gstatic.com/generate_204")
+                                put("interval", "3m")
+                                put("tolerance", 50)
+                                put("idle_timeout", "10m")
+                                put("interrupt_exist_connections", false)
+                            },
+                        )
+                    }
+                } else {
+                    val (_, outs) = ObhodProtocolParser.buildOutboundsForVpn(vpn, baseTag)
+                    outs.forEach { out ->
+                        val t = out.optString("tag")
+                        if (addedTags.add(t)) outbounds.put(out)
+                    }
                 }
             }
             return baseTag
@@ -121,6 +147,7 @@ object ObhodMultiCompiler {
                             put("server", dnsServerIp)
                             put("path", "/dns-query")
                             if (dnsDetour != "direct") put("detour", dnsDetour)
+                            if (!ipv4CidrRegex.matches(dnsServerIp)) put("domain_resolver", "dns-local")
                         },
                     )
                     put(
@@ -188,6 +215,12 @@ object ObhodMultiCompiler {
                 JSONObject().apply {
                     put("action", "sniff")
                     put("timeout", "300ms")
+                },
+            )
+            put(
+                JSONObject().apply {
+                    put("protocol", "dns")
+                    put("action", "hijack-dns")
                 },
             )
 
@@ -491,10 +524,49 @@ object ObhodMultiCompiler {
 
     suspend fun pingAll(vpns: List<ObhodVpn>, context: Context? = null): Map<String, Int?> =
         coroutineScope {
-            vpns.map { vpn ->
+            val direct = vpns.filterNot { it.isAutoSelect }.map { vpn ->
                 async(Dispatchers.IO) {
                     vpn.id to measureTcpPing(vpn.host, vpn.port, context = context)
                 }
-            }.awaitAll().toMap()
+            }.awaitAll().toMap().toMutableMap()
+            vpns.filter { it.isAutoSelect && it.subUrl.isNotBlank() }.forEach { autoVpn ->
+                val best = vpns
+                    .filter { !it.isAutoSelect && it.subUrl == autoVpn.subUrl }
+                    .mapNotNull { direct[it.id] }
+                    .minOrNull()
+                direct[autoVpn.id] = best
+            }
+            direct
+        }
+
+    suspend fun probeExitIp(timeoutMs: Int = 2500): Pair<String?, String?> =
+        withContext(Dispatchers.IO) {
+            val urls = listOf("http://1.1.1.1/cdn-cgi/trace", "https://1.1.1.1/cdn-cgi/trace")
+            for (u in urls) {
+                val res = runCatching {
+                    val conn = (java.net.URL(u).openConnection() as java.net.HttpURLConnection).apply {
+                        connectTimeout = timeoutMs
+                        readTimeout = timeoutMs
+                        requestMethod = "GET"
+                        setRequestProperty("User-Agent", "OBHOD/3.1")
+                    }
+                    try {
+                        val body = conn.inputStream.bufferedReader().use { it.readText() }
+                        var ip: String? = null
+                        var loc: String? = null
+                        body.lineSequence().forEach { line ->
+                            when {
+                                line.startsWith("ip=") -> ip = line.removePrefix("ip=").trim().ifBlank { null }
+                                line.startsWith("loc=") -> loc = line.removePrefix("loc=").trim().uppercase().ifBlank { null }
+                            }
+                        }
+                        if (ip != null) ip to loc else null
+                    } finally {
+                        conn.disconnect()
+                    }
+                }.getOrNull()
+                if (res != null) return@withContext res
+            }
+            null to null
         }
 }

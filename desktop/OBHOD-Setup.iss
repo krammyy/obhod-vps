@@ -78,6 +78,27 @@ begin
   Result := RegQueryDWordValue(HKLM, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Installed', Installed) and (Installed = 1);
 end;
 
+function DownloadWithFallback(PrimaryUrl, FallbackUrl, FileName: String): String;
+var TmpFile: String;
+begin
+  Result := '';
+  TmpFile := ExpandConstant('{tmp}\' + FileName);
+  try
+    DownloadTemporaryFile(PrimaryUrl, FileName, '', nil);
+    if FileExists(TmpFile) then begin
+      Result := TmpFile;
+      exit;
+    end;
+  except
+  end;
+  try
+    DownloadTemporaryFile(FallbackUrl, FileName, '', nil);
+    if FileExists(TmpFile) then
+      Result := TmpFile;
+  except
+  end;
+end;
+
 procedure EnsureDependencies;
 var
   TmpFile: String;
@@ -85,26 +106,26 @@ var
 begin
   if not IsVcRedistX64Installed then begin
     WizardForm.StatusLabel.Caption := 'Установка Visual C++ Redistributable x64...';
-    try
-      DownloadTemporaryFile('https://aka.ms/vs/17/release/vc_redist.x64.exe', 'vc_redist.x64.exe', '', nil);
-      TmpFile := ExpandConstant('{tmp}\vc_redist.x64.exe');
-      if FileExists(TmpFile) then
-        Exec(TmpFile, '/install /quiet /norestart', '', SW_HIDE, ewWaitUntilTerminated, Code);
-    except
-      // Non-fatal on offline machines; app can still proceed if DLLs are present
-    end;
+    TmpFile := DownloadWithFallback(
+      'https://github.com/krammyy/obhod-vps/releases/download/deps-windows/vc_redist.x64.exe',
+      'https://aka.ms/vs/17/release/vc_redist.x64.exe',
+      'vc_redist.x64.exe'
+    );
+    if TmpFile <> '' then
+      Exec(TmpFile, '/install /quiet /norestart', '', SW_HIDE, ewWaitUntilTerminated, Code);
   end;
 
   if not IsWebView2Installed then begin
-    WizardForm.StatusLabel.Caption := 'Установка Microsoft Edge WebView2 Runtime...';
-    try
-      DownloadTemporaryFile('https://go.microsoft.com/fwlink/p/?LinkId=2124703', 'MicrosoftEdgeWebview2Setup.exe', '', nil);
-      TmpFile := ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe');
-      if FileExists(TmpFile) then
-        Exec(TmpFile, '/silent /install', '', SW_HIDE, ewWaitUntilTerminated, Code);
-    except
+    WizardForm.StatusLabel.Caption := 'Загрузка и установка Microsoft Edge WebView2 Runtime...';
+    TmpFile := DownloadWithFallback(
+      'https://github.com/krammyy/obhod-vps/releases/download/deps-windows/MicrosoftEdgeWebView2RuntimeInstallerX64.exe',
+      'https://go.microsoft.com/fwlink/p/?LinkId=2124703',
+      'MicrosoftEdgeWebView2Setup.exe'
+    );
+    if TmpFile <> '' then
+      Exec(TmpFile, '/silent /install', '', SW_HIDE, ewWaitUntilTerminated, Code)
+    else
       SuppressibleMsgBox('Не удалось скачать Microsoft Edge WebView2 Runtime (нет интернета). OBHOD запустится в резервном режиме.', mbInformation, MB_OK, IDOK);
-    end;
   end;
 end;
 

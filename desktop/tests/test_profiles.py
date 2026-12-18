@@ -65,7 +65,10 @@ class ProfileTests(unittest.TestCase):
         self.assertNotIn("transport", outbound)
         self.assertEqual(outbound["flow"], "xtls-rprx-vision")
         self.assertEqual(outbound["tls"]["utls"]["fingerprint"], "chrome")
-        self.assertEqual(outbound["tls"]["reality"], {"enabled": True, "public_key": key, "short_id": "01a2"})
+        self.assertEqual(
+            outbound["tls"]["reality"],
+            {"enabled": True, "public_key": key, "short_id": "01a2", "key_share": "classical"},
+        )
 
     def test_subscription_formats_and_mixed_list(self):
         plain = "# Comment\r\n" + VLESS + "\r\nvmess://unsupported\r\n" + TROJAN + "#Trojan\r\n"

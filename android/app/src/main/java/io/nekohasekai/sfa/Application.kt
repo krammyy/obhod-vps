@@ -81,7 +81,6 @@ class Application : Application() {
                 it.debug = BuildConfig.DEBUG
             },
         )
-        Libbox.redirectStderr(File(workingDir, "stderr.log").path)
     }
 
     companion object {
