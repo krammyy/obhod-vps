@@ -449,16 +449,198 @@ def _parse_xray_json_configs(text: str) -> list[dict]:
     return servers
 
 
-def parse_profiles(text: str) -> list[dict]:
-    """Read VPN URI lines, base64-encoded list, or Xray JSON array. Never fetch URLs."""
+def _extract_awg_host(text: str) -> str:
+    for line in text.splitlines():
+        clean = line.partition("#")[0].strip()
+        if clean.lower().startswith("endpoint"):
+            _, sep, val = clean.partition("=")
+            if sep and val.strip():
+                ep = val.strip()
+                host, _, _ = ep.rpartition(":")
+                return (host.strip("[]") or "AmneziaWG")[:64]
+    return "AmneziaWG"
+
+
+def _extract_ovpn_host(text: str) -> str:
+    for line in text.splitlines():
+        clean = line.strip()
+        if not clean or clean.startswith(("#", ";")):
+            continue
+        parts = clean.split()
+        if len(parts) >= 2 and parts[0] == "remote":
+            return parts[1][:64]
+    return "OpenVPN"
+
+
+def _decode_bundle_config(item: dict) -> str:
+    if isinstance(item.get("config"), str) and item["config"].strip():
+        return item["config"]
+    if isinstance(item.get("config_b64"), str) and item["config_b64"].strip():
+        try:
+            raw = base64.b64decode("".join(item["config_b64"].split()), validate=True)
+            return raw.decode("utf-8-sig")
+        except Exception:
+            raise ValueError("Некорректный base64 в конфиге профиля") from None
+    raise ValueError("В профиле отсутствует поле config")
+
+
+def _parse_obhod_bundle(doc: dict) -> tuple[list[dict], dict]:
+    """Parse OBHOD Bundle v1 JSON (multi-protocol: URI, sing-box, AmneziaWG, OpenVPN)."""
+    meta: dict = {}
+    if isinstance(doc.get("title"), str) and doc["title"].strip():
+        meta["title"] = doc["title"].strip()[:64]
+    if doc.get("update_interval") is not None:
+        try:
+            iv = int(doc["update_interval"])
+            if 1 <= iv <= 720:
+                meta["update_interval"] = iv
+        except (TypeError, ValueError):
+            pass
+    if doc.get("update_interval_minutes") is not None:
+        try:
+            ivm = int(doc["update_interval_minutes"])
+            if 5 <= ivm <= 43200:
+                meta["update_interval_minutes"] = ivm
+        except (TypeError, ValueError):
+            pass
+    if isinstance(doc.get("fallback_urls"), list):
+        fallbacks: list[str] = []
+        for u in doc["fallback_urls"][:8]:
+            if isinstance(u, str) and u.strip():
+                try:
+                    fallbacks.append(_https_url(u.strip()))
+                except ValueError:
+                    continue
+        if fallbacks:
+            meta["fallback_urls"] = fallbacks
+    if isinstance(doc.get("defaults"), dict):
+        d = doc["defaults"]
+        defaults: dict = {}
+        if d.get("vpn_mode") in ("all", "ru_direct", "vpn_rules", "bypass_rules"):
+            defaults["vpn_mode"] = d["vpn_mode"]
+        if isinstance(d.get("vpn_rules"), list):
+            defaults["vpn_rules"] = [str(r).strip() for r in d["vpn_rules"] if str(r).strip()][:500]
+        if isinstance(d.get("auto_select"), bool):
+            defaults["auto_select"] = d["auto_select"]
+        if defaults:
+            meta["defaults"] = defaults
+
+    raw_profiles = doc.get("profiles")
+    if not isinstance(raw_profiles, list):
+        raise ValueError("OBHOD Bundle должен содержать список profiles")
+
+    servers: list[dict] = []
+    first_error = ""
+    for item in raw_profiles:
+        if len(servers) >= _MAX_PROFILES:
+            raise ValueError("Слишком много VPN-профилей в списке")
+        try:
+            if isinstance(item, str):
+                rec = _parse_link(item.strip())
+                if not _is_notice_server(rec):
+                    servers.append(rec)
+                continue
+            if not isinstance(item, dict):
+                continue
+            if item.get("enabled") is False:
+                continue
+
+            kind = str(item.get("type") or "").strip().lower()
+            custom_name = str(item.get("name") or "").strip()[:40]
+            bundle_key = str(item.get("id") or "").strip()[:64]
+
+            if kind in ("", "uri") and isinstance(item.get("uri"), str) and item["uri"].strip():
+                rec = _parse_link(item["uri"].strip())
+                if custom_name:
+                    rec["name"] = custom_name
+            elif kind in ("", "singbox", "outbound") and isinstance(item.get("outbound"), dict):
+                ob = dict(item["outbound"])
+                host = str(item.get("host") or ob.get("server") or "").strip()
+                rec = core.validate_server({
+                    "id": core.new_server_id(),
+                    "name": custom_name or host or "VPN",
+                    "host": host,
+                    "added": time.strftime("%Y-%m-%d"),
+                    "outbound": ob,
+                })
+            elif kind in ("amneziawg", "awg"):
+                import obhod_awg
+                cfg_text = _decode_bundle_config(item)
+                obhod_awg.validate_config(cfg_text)
+                host = str(item.get("host") or "").strip() or _extract_awg_host(cfg_text)
+                rec = {
+                    "id": core.new_server_id(),
+                    "name": custom_name or host or "AmneziaWG",
+                    "host": host,
+                    "added": time.strftime("%Y-%m-%d"),
+                    "_native_protocol": "amneziawg",
+                    "_native_config": cfg_text,
+                }
+            elif kind in ("openvpn", "ovpn"):
+                import obhod_openvpn
+                cfg_text = _decode_bundle_config(item)
+                cfg_text = obhod_openvpn.validate_config(cfg_text)
+                host = str(item.get("host") or "").strip() or _extract_ovpn_host(cfg_text)
+                rec = {
+                    "id": core.new_server_id(),
+                    "name": custom_name or host or "OpenVPN",
+                    "host": host,
+                    "added": time.strftime("%Y-%m-%d"),
+                    "_native_protocol": "openvpn",
+                    "_native_config": cfg_text,
+                }
+            else:
+                continue
+
+            if _is_notice_server(rec):
+                continue
+
+            opts = dict(rec.get("profile_options") or {})
+            if bundle_key:
+                opts["bundle_key"] = bundle_key
+            if item.get("priority") is not None:
+                try:
+                    opts["priority"] = int(item["priority"])
+                except (TypeError, ValueError):
+                    pass
+            for opt_k in ("sni", "doh_server"):
+                if isinstance(item.get(opt_k), str) and item[opt_k].strip():
+                    opts[opt_k] = item[opt_k].strip()
+            if item.get("mtu") is not None:
+                try:
+                    mtu = int(item["mtu"])
+                    if 576 <= mtu <= 9000:
+                        opts["mtu"] = mtu
+                except (TypeError, ValueError):
+                    pass
+            if opts:
+                rec["profile_options"] = opts
+            servers.append(rec)
+        except (ValueError, UnicodeError) as exc:
+            first_error = first_error or str(exc)
+
+    if not servers:
+        raise ValueError(first_error or "OBHOD Bundle не содержит поддерживаемых VPN-профилей")
+    return servers, meta
+
+
+def parse_profiles_with_meta(text: str) -> tuple[list[dict], dict]:
+    """Read OBHOD Bundle JSON, VPN URI lines, base64-encoded list, or Xray JSON array."""
     if len(text) > MAX_PROFILE_BYTES or len(text.encode("utf-8", errors="replace")) > MAX_PROFILE_BYTES:
         raise ValueError("Список VPN превышает допустимый размер")
     text = text.strip().removeprefix("\ufeff").strip()
+    if text.startswith("{"):
+        try:
+            doc = json.loads(text)
+        except json.JSONDecodeError:
+            doc = None
+        if isinstance(doc, dict) and str(doc.get("obhod_bundle") or "") == "1":
+            return _parse_obhod_bundle(doc)
     if text.startswith(("[", "{")):
         try:
             json_servers = _parse_xray_json_configs(text)
             if json_servers:
-                return json_servers
+                return json_servers, {}
         except ValueError:
             pass
     if "://" not in text and text:
@@ -466,11 +648,18 @@ def parse_profiles(text: str) -> list[dict]:
             text = _base64_text("".join(text.split()))
         except ValueError:
             raise ValueError("Ожидаются VPN-ссылки или список ссылок в base64") from None
+        if text.strip().startswith("{"):
+            try:
+                doc = json.loads(text.strip())
+            except json.JSONDecodeError:
+                doc = None
+            if isinstance(doc, dict) and str(doc.get("obhod_bundle") or "") == "1":
+                return _parse_obhod_bundle(doc)
         if text.strip().startswith(("[", "{")):
             try:
                 json_servers = _parse_xray_json_configs(text)
                 if json_servers:
-                    return json_servers
+                    return json_servers, {}
             except ValueError:
                 pass
     servers = []
@@ -498,6 +687,12 @@ def parse_profiles(text: str) -> list[dict]:
             msg = " ".join(n.strip() for n in notices if n.strip())[:320]
             raise ValueError(f"Подписка вернула уведомление: {msg}")
         raise ValueError(first_error or "Список не содержит поддерживаемых VPN-ссылок")
+    return servers, {}
+
+
+def parse_profiles(text: str) -> list[dict]:
+    """Read VPN URI lines, base64-encoded list, Xray JSON array, or OBHOD Bundle. Never fetch URLs."""
+    servers, _ = parse_profiles_with_meta(text)
     return servers
 
 
@@ -563,8 +758,7 @@ def _parse_userinfo_header(value: str) -> dict:
     return meta
 
 
-def fetch_subscription(url: str) -> tuple[list[dict], dict]:
-    """Fetch HTTPS subscription and return (servers, metadata_dict)."""
+def _fetch_single_subscription(url: str) -> tuple[list[dict], dict]:
     url = _https_url(unwrap_profile_link(url))
     request = urllib.request.Request(url, headers=_subscription_headers())
     opener = urllib.request.build_opener(_HTTPSRedirects())
@@ -612,7 +806,28 @@ def fetch_subscription(url: str) -> tuple[list[dict], dict]:
         text = body.decode("utf-8-sig")
     except UnicodeError:
         raise ValueError("Подписка должна быть в кодировке UTF-8") from None
-    return parse_profiles(text), meta
+    servers, bundle_meta = parse_profiles_with_meta(text)
+    if bundle_meta:
+        meta.update(bundle_meta)
+    return servers, meta
+
+
+def fetch_subscription(url: str, *, fallback_urls: list[str] | None = None) -> tuple[list[dict], dict]:
+    """Fetch HTTPS subscription (with optional fallback mirrors) and return (servers, metadata_dict)."""
+    candidates = [url]
+    if fallback_urls:
+        for fb in fallback_urls:
+            if isinstance(fb, str) and fb.strip() and fb.strip() not in candidates:
+                candidates.append(fb.strip())
+    last_exc: Exception | None = None
+    for candidate in candidates:
+        try:
+            return _fetch_single_subscription(candidate)
+        except ValueError as exc:
+            last_exc = exc
+            continue
+    assert last_exc is not None
+    raise last_exc
 
 
 def fetch_profiles(url: str) -> list[dict]:

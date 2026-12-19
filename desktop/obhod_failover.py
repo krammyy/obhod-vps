@@ -30,14 +30,69 @@ def server_endpoint(server: dict) -> tuple[str, int] | None:
     return host, 443
 
 
-def measure_server_latency(server: dict, timeout: float = 2.0) -> int | None:
-    """Measure direct TCP connect RTT in ms to the server's endpoint (bypassing TUN)."""
-    ep = server_endpoint(server)
-    if ep is None:
+def _native_probe_target(server: dict) -> tuple[str, int, str] | None:
+    """Return (host, port, proto) for a native WireGuard/AmneziaWG/OpenVPN profile."""
+    native = core.native_protocol(server)
+    if not native:
         return None
-    host, port = ep
+    try:
+        cfg_path = core.native_path(server)
+        if not cfg_path.is_file():
+            return None
+        text = cfg_path.read_text(encoding="utf-8-sig")
+    except Exception:
+        return None
+    if native == "AmneziaWG":
+        for line in text.splitlines():
+            clean = line.partition("#")[0].strip()
+            if clean.lower().startswith("endpoint") and "=" in clean:
+                ep = clean.partition("=")[2].strip()
+                host, sep, port_s = ep.rpartition(":")
+                host = host.strip("[]").strip()
+                if host and sep:
+                    try:
+                        return host, int(port_s), "udp"
+                    except ValueError:
+                        return host, 0, "udp"
+    elif native == "OpenVPN":
+        proto = "udp"
+        remote_host = ""
+        remote_port = 1194
+        for line in text.splitlines():
+            clean = line.strip()
+            if not clean or clean.startswith(("#", ";")):
+                continue
+            parts = clean.split()
+            if len(parts) >= 2 and parts[0] == "proto":
+                proto = "tcp" if parts[1].lower().startswith("tcp") else "udp"
+            elif len(parts) >= 2 and parts[0] == "remote" and not remote_host:
+                remote_host = parts[1]
+                if len(parts) >= 3:
+                    try:
+                        remote_port = int(parts[2])
+                    except ValueError:
+                        pass
+        if remote_host:
+            return remote_host, remote_port, proto
+    return None
+
+
+def measure_server_latency(server: dict, timeout: float = 2.0) -> int | None:
+    """Measure direct RTT in ms to the server's endpoint (TCP for sing-box/OVPN-TCP, ICMP for WG/AWG/OVPN-UDP)."""
     timeout_ms = max(200, int(round(float(timeout) * 1000)))
-    return net.tcp_ping(host, port, timeout_ms=timeout_ms, bypass_tun=True)
+    ep = server_endpoint(server)
+    if ep is not None:
+        host, port = ep
+        return net.tcp_ping(host, port, timeout_ms=timeout_ms, bypass_tun=True)
+    native_ep = _native_probe_target(server)
+    if native_ep is None:
+        return None
+    host, port, proto = native_ep
+    if proto == "tcp" and port > 0:
+        rtt = net.tcp_ping(host, port, timeout_ms=timeout_ms, bypass_tun=True)
+        if rtt is not None:
+            return rtt
+    return net.icmp_ping(host, timeout=timeout_ms)
 
 
 def measure_all_servers(

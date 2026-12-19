@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import TypeGuard
 
 APP_NAME = "OBHOD"
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.1.1"
 DEVELOPER = "krammy"
 BUNDLED_SERVER_FILE = "server.json"
 TUN_NAME = "obh"
@@ -287,7 +287,9 @@ def get_options() -> dict:
     result["log_dir"] = str(result["log_dir"] or "").strip()
     result["auto_return"] = bool(result.get("auto_return", True))
     result["auto_update"] = bool(result.get("auto_update", True))
-    if result.get("theme") not in ("dark", "light", "graphite"):
+    if result.get("theme") == "graphite":
+        result["theme"] = "classic"
+    if result.get("theme") not in ("dark", "light", "classic"):
         result["theme"] = "dark"
     try:
         result["failover_threshold"] = max(1, min(10, int(result["failover_threshold"])))
@@ -1032,7 +1034,7 @@ def save_subscription(url: str, *, name: str = "", meta: dict | None = None,
             entry["auto_update_hours"] = int(meta["update_interval"])
     entry["updated_at"] = now
     if meta:
-        for k in ("upload", "download", "total", "expire", "title", "support_url", "announce_url", "web_url"):
+        for k in ("upload", "download", "total", "expire", "title", "support_url", "announce_url", "web_url", "update_interval_minutes", "fallback_urls"):
             if k in meta and meta[k] is not None:
                 entry[k] = meta[k]
         if meta.get("title") and not name:
@@ -1049,15 +1051,22 @@ def remove_subscription(url: str, *, delete_servers: bool = False) -> None:
     save_settings(settings)
     if delete_servers:
         data = load_servers()
-        removed_ids = {
-            s.get("id") for s in data["servers"]
+        removed_servers = [
+            s for s in data["servers"]
             if (s.get("profile_options") or {}).get("subscription_url") == url
             or s.get("auto_select_group") == url
-        }
+        ]
+        removed_ids = {s.get("id") for s in removed_servers}
         data["servers"] = [
             s for s in data["servers"]
             if s.get("id") not in removed_ids
         ]
+        for s in removed_servers:
+            if native_protocol(s):
+                try:
+                    native_path(s).unlink(missing_ok=True)
+                except Exception:
+                    pass
         for s in data["servers"]:
             if s.get("backup_id") in removed_ids:
                 s["backup_id"] = ""
@@ -1210,9 +1219,19 @@ def refresh_subscription(
     default_ks_strict: bool = False,
     enable_auto_if_none: bool = False,
 ) -> tuple[int, dict]:
-    """Re-fetch a subscription URL, keep user routing/KS settings, and maintain Auto-Select node."""
+    """Re-fetch a subscription URL, keep user routing/KS settings, persist native configs, and maintain Auto-Select node."""
     import obhod_profiles as profiles
-    fetched, meta = profiles.fetch_subscription(url)
+    existing_sub = next((s for s in get_subscriptions() if s.get("url") == url), None)
+    saved_fallbacks = existing_sub.get("fallback_urls") if isinstance(existing_sub, dict) else None
+    if isinstance(saved_fallbacks, list) and saved_fallbacks:
+        fetched, meta = profiles.fetch_subscription(url, fallback_urls=saved_fallbacks)
+    else:
+        fetched, meta = profiles.fetch_subscription(url)
+    bundle_defaults = meta.get("defaults") if isinstance(meta.get("defaults"), dict) else {}
+    eff_default_mode = str(bundle_defaults.get("vpn_mode") or default_mode)
+    eff_default_rules = list(bundle_defaults.get("vpn_rules")) if "vpn_rules" in bundle_defaults else list(default_rules or [])
+    allow_auto_select = bool(bundle_defaults.get("auto_select", True))
+
     sub_name = str(meta.get("title") or "").strip()
     entry = save_subscription(url, name=sub_name, meta=meta)
     group_label = str(entry.get("name") or sub_name or url)
@@ -1223,11 +1242,15 @@ def refresh_subscription(
         or s.get("auto_select_group") == url
     ]
     prev_auto = next((s for s in prev_group if is_auto_select(s)), None)
+    prev_by_bundle_key: dict[str, dict] = {}
     prev_by_key: dict[tuple[str, str], dict] = {}
     prev_by_name: dict[str, dict] = {}
     for s in prev_group:
         if is_auto_select(s):
             continue
+        bk = str((s.get("profile_options") or {}).get("bundle_key") or "").strip()
+        if bk:
+            prev_by_bundle_key[bk] = s
         prev_by_key[(str(s.get("name") or ""), str(s.get("host") or ""))] = s
         prev_by_name[str(s.get("name") or "")] = s
 
@@ -1238,8 +1261,9 @@ def refresh_subscription(
     ]
     any_enabled_before = any(s.get("enabled") for s in data["servers"])
 
+    sb_count = sum(1 for s in fetched if not s.get("_native_protocol") and not native_protocol(s))
     new_group: list[dict] = []
-    if len(fetched) >= 2:
+    if allow_auto_select and sb_count >= 2:
         auto_rec: dict = {
             "id": new_server_id(),
             "name": "Авто выбор",
@@ -1247,8 +1271,8 @@ def refresh_subscription(
             "added": time.strftime("%Y-%m-%d"),
             "auto_select_group": url,
             "profile_options": {"subscription_url": url, "group": group_label},
-            "vpn_mode": default_mode,
-            "vpn_rules": list(default_rules or []),
+            "vpn_mode": eff_default_mode,
+            "vpn_rules": list(eff_default_rules),
             "kill_switch": bool(default_ks),
             "kill_switch_scope": "all" if default_ks_scope == "all" else "vpn_rules",
             "kill_switch_strict_when_off": bool(default_ks_strict),
@@ -1258,23 +1282,50 @@ def refresh_subscription(
             auto_rec["enabled"] = True
         new_group.append(auto_rec)
 
+    kept_native_paths: set[Path] = set()
     for idx, srv in enumerate(fetched):
         opts = dict(srv.get("profile_options") or {})
         opts["subscription_url"] = url
         opts["group"] = group_label
         srv["profile_options"] = opts
-        prev = prev_by_key.get((str(srv.get("name") or ""), str(srv.get("host") or ""))) or prev_by_name.get(str(srv.get("name") or ""))
+        bk = str(opts.get("bundle_key") or "").strip()
+        prev = (
+            (prev_by_bundle_key.get(bk) if bk else None)
+            or prev_by_key.get((str(srv.get("name") or ""), str(srv.get("host") or "")))
+            or prev_by_name.get(str(srv.get("name") or ""))
+        )
+
+        native_proto = srv.pop("_native_protocol", None)
+        native_cfg = srv.pop("_native_config", None)
+        if native_proto == "amneziawg" and isinstance(native_cfg, str):
+            srv["awg_id"] = (prev.get("awg_id") if prev and prev.get("awg_id") else None) or secrets.token_hex(16)
+            save_native_config(srv, native_cfg)
+            kept_native_paths.add(native_path(srv))
+        elif native_proto == "openvpn" and isinstance(native_cfg, str):
+            srv["ovpn_id"] = (prev.get("ovpn_id") if prev and prev.get("ovpn_id") else None) or secrets.token_hex(16)
+            save_native_config(srv, native_cfg)
+            kept_native_paths.add(native_path(srv))
+
         if prev:
             _carry_vpn_user_fields(srv, prev)
         else:
-            srv["vpn_mode"] = default_mode
-            srv["vpn_rules"] = list(default_rules or [])
+            srv["vpn_mode"] = eff_default_mode
+            srv["vpn_rules"] = list(eff_default_rules)
             srv["kill_switch"] = bool(default_ks)
             srv["kill_switch_scope"] = "all" if default_ks_scope == "all" else "vpn_rules"
             srv["kill_switch_strict_when_off"] = bool(default_ks_strict)
-            if enable_auto_if_none and len(fetched) == 1 and idx == 0 and not any_enabled_before:
+            if enable_auto_if_none and sb_count < 2 and idx == 0 and not any_enabled_before:
                 srv["enabled"] = True
         new_group.append(srv)
+
+    for old_srv in prev_group:
+        if native_protocol(old_srv):
+            try:
+                old_p = native_path(old_srv)
+                if old_p not in kept_native_paths:
+                    old_p.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     kept.extend(new_group)
     data["servers"] = kept
@@ -1282,6 +1333,52 @@ def refresh_subscription(
         data["active"] = kept[0]["id"]
     save_servers(data)
     return len(fetched), entry
+
+
+def apply_bootstrap_if_present() -> dict | None:
+    """Apply optional one-time office bootstrap.json (theme + subscription_url) on first run."""
+    settings = load_settings()
+    if settings.get("bootstrap_applied"):
+        return None
+    candidates = [plat.app_dir() / "bootstrap.json"]
+    if getattr(sys, "frozen", False):
+        candidates.insert(0, Path(sys.executable).resolve().parent / "bootstrap.json")
+    src = next((p for p in candidates if p.is_file()), None)
+    if src is None:
+        return None
+    try:
+        doc = json.loads(src.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return None
+    if not isinstance(doc, dict):
+        return None
+
+    applied: dict = {}
+    theme = str(doc.get("theme") or "").strip().lower()
+    if theme == "graphite":
+        theme = "classic"
+    if theme in ("dark", "light", "classic"):
+        opts = get_options()
+        opts["theme"] = theme
+        save_lists_and_options(get_lists(), opts)
+        applied["theme"] = theme
+
+    sub_url = str(doc.get("subscription_url") or "").strip()
+    if sub_url.startswith("https://"):
+        try:
+            count, _ = refresh_subscription(sub_url, enable_auto_if_none=True)
+            applied["subscription_url"] = sub_url
+            applied["servers"] = count
+        except Exception:
+            # Save the subscription URL even if offline on first launch so auto-refresh picks it up later.
+            save_subscription(sub_url, name=str(doc.get("subscription_name") or "").strip())
+            applied["subscription_url"] = sub_url
+            applied["deferred"] = True
+
+    settings = load_settings()
+    settings["bootstrap_applied"] = True
+    save_settings(settings)
+    return applied
 
 
 def active_server() -> dict:
@@ -2109,6 +2206,15 @@ def vpn_protocol_label(server: dict) -> str:
     if is_auto_select(server):
         return "Авто выбор"
     if native := native_protocol(server):
+        if native == "AmneziaWG":
+            try:
+                import obhod_awg
+                cfg_path = native_path(server)
+                if cfg_path.is_file():
+                    text = cfg_path.read_text(encoding="utf-8-sig")
+                    return "AmneziaWG" if obhod_awg.is_amneziawg_obfuscated(text) else "WireGuard"
+            except Exception:
+                pass
         return native
     if "outbound" in server:
         ob = server["outbound"]

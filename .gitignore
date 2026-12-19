@@ -1,0 +1,8 @@
+dist/
+bootstrap.json
+.env
+.env.*
+*.ovpn
+*.conf
+*.keystore
+*.jks

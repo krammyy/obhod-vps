@@ -16,8 +16,8 @@ from pathlib import Path
 
 MAX_CONFIG_BYTES = 64 * 1024
 _INVALID = "Invalid AmneziaWG configuration."
-_INTERFACE = frozenset("privatekey address dns mtu jc jmin jmax s1 s2 h1 h2 h3 h4".split())
-_PEER = frozenset("publickey endpoint allowedips persistentkeepalive".split())
+_INTERFACE = frozenset("privatekey address dns mtu listenport jc jmin jmax s1 s2 h1 h2 h3 h4".split())
+_PEER = frozenset("publickey presharedkey endpoint allowedips persistentkeepalive".split())
 _LABEL = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
 
 
@@ -41,7 +41,7 @@ def _ip(value: str):
 
 
 def _validate_value(key: str, value: str) -> None:
-    if key in {"privatekey", "publickey"}:
+    if key in {"privatekey", "publickey", "presharedkey"}:
         raw = base64.b64decode(value, validate=True)
         if len(raw) != 32 or not any(raw) or base64.b64encode(raw).decode("ascii") != value:
             raise ValueError
@@ -69,6 +69,8 @@ def _validate_value(key: str, value: str) -> None:
             _host(host)
     elif key in {"h1", "h2", "h3", "h4"}:
         _decimal(value, 0, 0xffffffff)
+    elif key == "listenport":
+        _decimal(value, 1, 65535)
     elif key != "persistentkeepalive" or value.lower() != "off":
         _decimal(value, 576 if key == "mtu" else 0, 65535)
 
@@ -274,10 +276,47 @@ def _subtract_ipv4_cidrs(excludes: list[str]) -> list[str]:
     return [str(n) for n in ipaddress.collapse_addresses(remaining)]
 
 
+_AWG_OBFS_KEYS = frozenset("jc jmin jmax s1 s2 h1 h2 h3 h4".split())
+
+
+def is_amneziawg_obfuscated(text: str) -> bool:
+    """Return True if the config contains AmneziaWG obfuscation parameters (Jc/Jmin/S1/H1..H4)."""
+    in_iface = False
+    for line in text.removeprefix("\ufeff").replace("\r\n", "\n").split("\n"):
+        stripped = line.partition("#")[0].strip().lower()
+        if stripped == "[interface]":
+            in_iface = True
+        elif stripped.startswith("[") and stripped.endswith("]"):
+            in_iface = False
+        elif in_iface and "=" in stripped:
+            key = stripped.partition("=")[0].strip()
+            if key in _AWG_OBFS_KEYS:
+                return True
+    return False
+
+
+def _is_full_tunnel_allowed_ips(text: str) -> bool:
+    """Return True if the config's [Peer] AllowedIPs routes all IPv4 traffic (0.0.0.0/0 or /1 split)."""
+    in_peer = False
+    for line in text.removeprefix("\ufeff").replace("\r\n", "\n").split("\n"):
+        stripped = line.partition("#")[0].strip().lower()
+        if stripped == "[peer]":
+            in_peer = True
+        elif stripped.startswith("[") and stripped.endswith("]"):
+            in_peer = False
+        elif in_peer and stripped.startswith("allowedips") and "=" in stripped:
+            _, _, val = stripped.partition("=")
+            items = {part.strip() for part in val.split(",") if part.strip()}
+            return "0.0.0.0/0" in items or {"0.0.0.0/1", "128.0.0.0/1"} <= items
+    return True
+
+
 def apply_routing_mode(text: str, mode: str = "vpn", lists: dict | None = None, *, kill_switch: bool = False) -> str:
     """Return a runtime AmneziaWG config with AllowedIPs adjusted for VPN / VPN- / VPN+."""
     lists = lists or {}
     if mode == "vpn":
+        if not kill_switch and not _is_full_tunnel_allowed_ips(text):
+            return text  # Preserve corporate/office split-tunnel AllowedIPs!
         new_allowed = "0.0.0.0/0" if kill_switch else "0.0.0.0/1, 128.0.0.0/1"
     elif mode == "vpn_plus":
         cidrs = [c for c in (lists.get("proxy_cidr") or []) if ":" not in c]

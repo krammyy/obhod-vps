@@ -119,23 +119,34 @@ class ObhodBridge:
         threading.Thread(target=self._auto_refresh_subscriptions, daemon=True).start()
 
     def _auto_refresh_subscriptions(self) -> None:
-        time.sleep(3.0)
-        if self._stop_evt.is_set():
+        if self._stop_evt.wait(3.0):
             return
-        now = int(time.time())
-        for sub in core.get_subscriptions():
-            if self._stop_evt.is_set():
+        try:
+            core.apply_bootstrap_if_present()
+        except Exception:
+            pass
+        while not self._stop_evt.is_set():
+            now = int(time.time())
+            for sub in core.get_subscriptions():
+                if self._stop_evt.is_set():
+                    return
+                url = str(sub.get("url") or "")
+                if not url.startswith("https://"):
+                    continue
+                iv_min = sub.get("update_interval_minutes")
+                if iv_min is not None:
+                    interval_sec = max(300, int(iv_min) * 60)
+                else:
+                    hours = max(1, int(sub.get("auto_update_hours") or 24))
+                    interval_sec = hours * 3600
+                updated = int(sub.get("updated_at") or 0)
+                if now - updated >= interval_sec:
+                    try:
+                        self.refresh_subscription(url)
+                    except Exception:
+                        pass
+            if self._stop_evt.wait(300.0):
                 return
-            url = str(sub.get("url") or "")
-            if not url.startswith("https://"):
-                continue
-            hours = max(1, int(sub.get("auto_update_hours") or 24))
-            updated = int(sub.get("updated_at") or 0)
-            if now - updated >= hours * 3600:
-                try:
-                    self.refresh_subscription(url)
-                except Exception:
-                    pass
 
     def shutdown(self) -> None:
         self._stop_evt.set()
@@ -290,7 +301,8 @@ class ObhodBridge:
 
     def set_theme(self, theme: str) -> dict:
         opts = core.get_options()
-        chosen = theme if theme in ("dark", "light", "graphite") else "dark"
+        raw = "classic" if theme == "graphite" else theme
+        chosen = raw if raw in ("dark", "light", "classic") else "dark"
         opts["theme"] = chosen
         core.save_lists_and_options(core.get_lists(), opts)
         _apply_win_caption_theme(self._window, chosen)
@@ -708,7 +720,8 @@ class ObhodBridge:
 _THEME_BG = {
     "dark": "#000000",
     "light": "#f5f5f3",
-    "graphite": "#1a1a1c",
+    "classic": "#f5f5f3",
+    "graphite": "#f5f5f3",
 }
 _TRANSPARENT_ICON_HANDLE = None
 _APP_ICON_HANDLE = None
@@ -837,7 +850,7 @@ def _apply_win_caption_theme(window, theme: str, *, hide_icon: bool = False) -> 
                 user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FLAGS)
 
         # Match caption & text color to active theme (COLORREF = 0x00BBGGRR)
-        is_light = theme == "light"
+        is_light = theme in ("light", "classic", "graphite")
         dark_val = ctypes.c_int(0 if is_light else 1)
         if dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark_val), ctypes.sizeof(dark_val)) != 0:
             dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(dark_val), ctypes.sizeof(dark_val))

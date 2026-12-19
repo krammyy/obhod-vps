@@ -284,7 +284,12 @@ def icmp_ping(target: str, timeout: int = 1000) -> int | None:
     if not handle or handle == C.c_void_p(-1).value:
         return None
     try:
-        dest = struct.unpack('<I', socket.inet_aton(target))[0]
+        try:
+            dest_ip = target
+            socket.inet_aton(dest_ip)
+        except OSError:
+            dest_ip = socket.gethostbyname(target)
+        dest = struct.unpack('<I', socket.inet_aton(dest_ip))[0]
         payload = C.create_string_buffer(b'OBHOD')
         reply = C.create_string_buffer(256)
         n = dll.IcmpSendEcho(handle, dest, payload, 5, None, reply, len(reply), timeout)

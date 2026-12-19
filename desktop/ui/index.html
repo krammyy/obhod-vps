@@ -23,7 +23,8 @@
       --o-track: #1c1c1c;
       --o-grid: #151515;
     }
-    .obhod-shell[data-theme="light"] {
+    .obhod-shell[data-theme="light"],
+    .obhod-shell[data-theme="classic"] {
       --o-bg: #f5f5f3;
       --o-surface: #ffffff;
       --o-surface-2: #efefec;
@@ -37,21 +38,6 @@
       --o-inv-ink: #ffffff;
       --o-track: #d6d6d0;
       --o-grid: #e8e8e4;
-    }
-    .obhod-shell[data-theme="graphite"] {
-      --o-bg: #1a1a1c;
-      --o-surface: #222225;
-      --o-surface-2: #2b2b2f;
-      --o-hover: #343439;
-      --o-border: #3a3a40;
-      --o-border-strong: #54545c;
-      --o-ink: #ececef;
-      --o-ink-2: #c4c4ca;
-      --o-muted: #8b8b94;
-      --o-inv-bg: #ececef;
-      --o-inv-ink: #1a1a1c;
-      --o-track: #35353b;
-      --o-grid: #2f2f35;
     }
 
     .obhod-shell {
@@ -195,7 +181,8 @@
       box-shadow: 0 0 7px 1px rgba(255, 255, 255, 0.42), 0 0 12px 2px rgba(255, 255, 255, 0.15);
       animation: heartbeat-core 1.5s cubic-bezier(0.25, 0.1, 0.25, 1) infinite;
     }
-    .obhod-shell[data-theme="light"] .heart-dot[data-on="true"] {
+    .obhod-shell[data-theme="light"] .heart-dot[data-on="true"],
+    .obhod-shell[data-theme="classic"] .heart-dot[data-on="true"] {
       box-shadow: 0 0 6px 1px rgba(14, 14, 14, 0.3), 0 0 10px 2px rgba(14, 14, 14, 0.12);
     }
     .heart-dot[data-on="true"]::after {
@@ -308,6 +295,9 @@
       object-fit: cover;
       flex-shrink: 0;
     }
+    .brand-logo-classic { display: none; }
+    .obhod-shell[data-theme="classic"] .brand-logo-default { display: none; }
+    .obhod-shell[data-theme="classic"] .brand-logo-classic { display: block; }
     .brand-row { display: flex; align-items: center; gap: 8px; }
     .brand-title { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; line-height: 1; }
     .apps-box {
@@ -726,11 +716,17 @@
   <!-- Top App Bar -->
   <header class="app-header">
     <div class="brand">
-      <img src="obhod-icon.png" alt="OBHOD" class="brand-logo" />
+      <img src="obhod-icon.png" alt="OBHOD" class="brand-logo brand-logo-default" />
+      <svg class="brand-logo brand-logo-classic" viewBox="0 0 52 52" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="OBHOD">
+        <rect width="52" height="52" rx="10" fill="#141414"/>
+        <path d="M26 11L38 15.8V24.6C38 32.1 32.9 38.4 26 41C19.1 38.4 14 32.1 14 24.6V15.8L26 11Z" stroke="#FFFFFF" stroke-width="2.4" stroke-linejoin="round"/>
+        <circle cx="26" cy="25.5" r="4.5" stroke="#FFFFFF" stroke-width="2.2"/>
+        <path d="M26 17.5V21M26 30V33.5" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round"/>
+      </svg>
       <div style="min-width: 0;">
         <div class="brand-row">
           <span class="brand-title">OBHOD</span>
-          <span id="appVersionBadge" class="badge">v3.0.2</span>
+          <span id="appVersionBadge" class="badge">v3.1.1</span>
         </div>
         <div id="headerSummary" class="o-muted" style="font-size: 12px; margin-top: 2px;">Загрузка…</div>
       </div>
@@ -822,7 +818,7 @@
             <div class="grid-3">
               <button class="o-btn theme-btn" data-theme-btn="dark">Тёмная</button>
               <button class="o-btn theme-btn" data-theme-btn="light">Светлая</button>
-              <button class="o-btn theme-btn" data-theme-btn="graphite">Графит</button>
+              <button class="o-btn theme-btn" data-theme-btn="classic">Классика</button>
             </div>
           </div>
 
@@ -1126,7 +1122,7 @@
 
 <script>
   let state = {
-    version: "3.1.0",
+    version: "3.1.1",
     custom_groups: [],
     subscriptions: [],
     vpns: [],
@@ -1163,7 +1159,8 @@
   }
 
   function applyTheme(theme) {
-    const t = (theme === "light" || theme === "graphite") ? theme : "dark";
+    const raw = theme === "graphite" ? "classic" : theme;
+    const t = (raw === "light" || raw === "classic") ? raw : "dark";
     shell.dataset.theme = t;
     document.querySelectorAll(".theme-btn").forEach(b => {
       const act = b.dataset.themeBtn === t;
@@ -1422,8 +1419,8 @@
   }
 
   function renderHeader() {
-    document.getElementById("appVersionBadge").textContent = "v" + (state.version || "3.1.0");
-    document.getElementById("updateCurVer").textContent = "v" + (state.version || "3.1.0");
+    document.getElementById("appVersionBadge").textContent = "v" + (state.version || "3.1.1");
+    document.getElementById("updateCurVer").textContent = "v" + (state.version || "3.1.1");
     const active = state.vpns.filter(v => v.enabled);
     const strictKs = state.vpns.some(v => !v.enabled && v.kill_switch && v.kill_switch_strict_when_off);
     const onBak = active.filter(v => state.overrides && state.overrides[v.id]);
