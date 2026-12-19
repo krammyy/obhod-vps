@@ -32,9 +32,16 @@ def main() -> None:
     if "--stop" in sys.argv:
         core.stop_obhod()
         return
+    queued_deeplink = False
+    for arg in sys.argv[1:]:
+        if str(arg).lower().startswith("obhod://"):
+            if core.queue_deep_link(arg):
+                queued_deeplink = True
     if not platform_layer.prepare_privileges():
         return
     if not platform_layer.acquire_single_instance():
+        if queued_deeplink:
+            return
         platform_layer.fatal_box("Приложение уже запущено.")
         return
     if "--classic" not in sys.argv:

@@ -133,7 +133,31 @@ def _exe() -> Path:
 
 
 _LINUX_IFACE = "obhawg"
-_LINUX_CONF = Path("/tmp") / f"{_LINUX_IFACE}.conf"
+
+
+def _linux_conf_path() -> Path:
+    base = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    runtime_dir = base / "obhod-vps" / "awg-runtime"
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        runtime_dir.chmod(0o700)
+    except OSError:
+        pass
+    return runtime_dir / f"{_LINUX_IFACE}.conf"
+
+
+def _write_private_file(path: Path, text: str) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+    except Exception:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _linux_quick() -> str | None:
@@ -203,13 +227,14 @@ def stop():
     if sys.platform != "win32":
         import shutil
         quick = _linux_quick()
+        conf_path = _linux_conf_path()
         if quick and _state():
-            cmd = [quick, "down", str(_LINUX_CONF) if _LINUX_CONF.is_file() else _LINUX_IFACE]
+            cmd = [quick, "down", str(conf_path) if conf_path.is_file() else _LINUX_IFACE]
             if os.geteuid() != 0 and (pk := shutil.which("pkexec")):
                 cmd = [pk, *cmd]
             _run(*cmd, timeout=25)
         try:
-            _LINUX_CONF.unlink(missing_ok=True)
+            conf_path.unlink(missing_ok=True)
         except OSError:
             pass
         return
@@ -371,12 +396,9 @@ def start(source: Path, *, mode: str = "vpn", lists: dict | None = None, kill_sw
             if not quick:
                 return False, "Не найден awg-quick или wg-quick. Установите amneziawg-tools или wireguard-tools."
             stop()
-            _LINUX_CONF.write_text(text, encoding="utf-8")
-            try:
-                _LINUX_CONF.chmod(0o600)
-            except OSError:
-                pass
-            cmd = [quick, "up", str(_LINUX_CONF)]
+            conf_path = _linux_conf_path()
+            _write_private_file(conf_path, text)
+            cmd = [quick, "up", str(conf_path)]
             if os.geteuid() != 0 and (pk := shutil.which("pkexec")):
                 cmd = [pk, *cmd]
             result = _run(*cmd, timeout=30)

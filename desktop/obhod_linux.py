@@ -310,9 +310,19 @@ def _nft_cmd(args: list[str]) -> subprocess.CompletedProcess | None:
 
 def enable_kill_switch(vpn_server_ip: str = "") -> None:
     """Block non-VPN egress on Linux using a dedicated nftables table."""
+    import ipaddress
     disable_kill_switch()
-    allow_server = f"ip daddr {vpn_server_ip} accept;" if vpn_server_ip and ":" not in vpn_server_ip else ""
-    allow_server6 = f"ip6 daddr {vpn_server_ip} accept;" if vpn_server_ip and ":" in vpn_server_ip else ""
+    allow_server = ""
+    allow_server6 = ""
+    if vpn_server_ip:
+        try:
+            parsed_ip = ipaddress.ip_address(str(vpn_server_ip).strip())
+            if isinstance(parsed_ip, ipaddress.IPv4Address):
+                allow_server = f"ip daddr {parsed_ip} accept;"
+            elif isinstance(parsed_ip, ipaddress.IPv6Address):
+                allow_server6 = f"ip6 daddr {parsed_ip} accept;"
+        except ValueError:
+            pass
     ruleset = (
         f"add table inet {_NFT_TABLE}\n"
         f"add chain inet {_NFT_TABLE} output {{ type filter hook output priority 0; policy drop; }}\n"

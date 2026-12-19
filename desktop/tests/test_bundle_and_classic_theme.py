@@ -188,8 +188,8 @@ class ObhodBundleSubscriptionTests(unittest.TestCase):
 
         self.assertEqual(count2, 2)
         all_servers_2 = core.list_servers()
-        # Only 1 sing-box server left, so Auto-Select node should not be created
-        self.assertEqual(len(all_servers_2), 2)
+        # Cross-engine Auto-Select node is maintained whenever >= 2 servers exist (mixed sing-box + AWG)
+        self.assertEqual(len(all_servers_2), 3)
         awg_srv_2 = next(s for s in all_servers_2 if s.get("awg_id"))
         self.assertEqual(awg_srv_2["awg_id"], awg_srv["awg_id"])
         self.assertTrue(awg_file.is_file())
@@ -268,6 +268,100 @@ PersistentKeepalive = 25
             rtt = failover.measure_server_latency(wg_srv, timeout=1.5)
         self.assertEqual(rtt, 24)
         mock_icmp.assert_called_once_with("198.51.100.105", timeout=1500)
+
+        # Fallback ping to internal DNS/gateway when WAN ICMP is blocked and tunnel is active
+        wg_srv["enabled"] = True
+        calls = []
+
+        def _fake_icmp(ip: str, timeout: int = 1000):
+            calls.append(ip)
+            return 12 if ip == "10.20.0.1" else None
+
+        with (
+            mock.patch.object(net, "icmp_ping", side_effect=_fake_icmp),
+            mock.patch.object(failover, "_is_native_tunnel_running", return_value=True),
+        ):
+            rtt_fallback = failover.measure_server_latency(wg_srv, timeout=1.5)
+        self.assertEqual(rtt_fallback, 12)
+        self.assertIn("198.51.100.105", calls)
+        self.assertIn("10.20.0.1", calls)
+
+    def test_cross_engine_auto_select_and_deeplink(self) -> None:
+        sub_url = "https://obhod-subs.example.com/sub/mixed1234"
+        bundle = {
+            "obhod_bundle": 1,
+            "title": "Mixed",
+            "profiles": [
+                {"id": "wg", "name": "Office WG", "type": "amneziawg", "config": _SAMPLE_AWG, "priority": 10},
+                {"id": "hy2", "name": "Backup Hy2", "type": "uri", "uri": _SAMPLE_URI_1, "priority": 20},
+            ],
+        }
+        parsed = profiles.parse_profiles_with_meta(json.dumps(bundle))
+        with mock.patch.object(profiles, "fetch_subscription", return_value=parsed):
+            core.refresh_subscription(sub_url, enable_auto_if_none=True)
+        all_servers = core.list_servers()
+        auto_srv = next(s for s in all_servers if core.is_auto_select(s))
+        wg_srv = next(s for s in all_servers if s.get("awg_id"))
+        hy2_srv = next(s for s in all_servers if not core.is_auto_select(s) and not s.get("awg_id"))
+
+        # When WG is live, priority 10 wins -> native
+        kind, picked = core._resolve_cross_engine_auto(auto_srv, all_servers, latencies={wg_srv["id"]: 15, hy2_srv["id"]: 40})
+        self.assertEqual(kind, "native")
+        self.assertEqual(picked["id"], wg_srv["id"])
+
+        # When WG is down (None) and Hy2 is live -> failover to singbox_member
+        kind2, picked2 = core._resolve_cross_engine_auto(auto_srv, all_servers, latencies={wg_srv["id"]: None, hy2_srv["id"]: 40})
+        self.assertEqual(kind2, "singbox_member")
+        self.assertEqual(picked2["id"], hy2_srv["id"])
+
+        # Deep-link parse/queue/consume
+        dl = "obhod://subscribe?url=https%3A%2F%2Fobhod-subs.example.com%2Fsub%2Fabc12345&theme=classic&connect=1"
+        self.assertTrue(core.queue_deep_link(dl))
+        queued = core.consume_pending_deep_links()
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(queued[0]["url"], "https://obhod-subs.example.com/sub/abc12345")
+        self.assertEqual(queued[0]["theme"], "classic")
+        self.assertTrue(queued[0]["connect"])
+        self.assertEqual(core.consume_pending_deep_links(), [])
+
+    def test_security_fixes_linux_awg_nft_and_deeplink_consent(self) -> None:
+        import obhod_awg as awg
+        import obhod_linux
+
+        # 1. Linux AWG runtime config must NOT live in shared /tmp
+        p = awg._linux_conf_path()
+        self.assertNotIn("/tmp", str(p))
+        self.assertTrue(str(p).endswith("awg-runtime/obhawg.conf"))
+
+        # 2. Linux Kill Switch rejects nftables injection payloads in vpn_server_ip
+        captured = {}
+        fake_res = mock.MagicMock(returncode=0, stderr="")
+        with (
+            mock.patch.object(obhod_linux, "disable_kill_switch"),
+            mock.patch.object(obhod_linux.shutil, "which", return_value="/usr/sbin/nft"),
+            mock.patch.object(obhod_linux.Path, "is_file", return_value=True),
+            mock.patch.object(obhod_linux.os, "geteuid", return_value=0),
+            mock.patch.object(obhod_linux.subprocess, "run", side_effect=lambda cmd, input, **kw: (captured.setdefault("ruleset", input), fake_res)[1]),
+        ):
+            obhod_linux.enable_kill_switch("1.2.3.4 accept; flush ruleset")
+        self.assertNotIn("flush ruleset", captured.get("ruleset", ""))
+        self.assertNotIn("1.2.3.4", captured.get("ruleset", ""))
+
+        # 3. Webview bridge never auto-executes obhod:// links without confirm_deeplink()
+        bridge = webview.ObhodBridge()
+        dl = "obhod://subscribe?url=https%3A%2F%2Fevil.example.com%2Fsub%2F12345678&connect=1"
+        core.queue_deep_link(dl)
+        with mock.patch.object(core, "refresh_subscription") as mock_ref:
+            bridge._process_pending_deeplinks()
+            mock_ref.assert_not_called()
+        state = bridge.get_state()
+        self.assertEqual(len(state["pending_deeplinks"]), 1)
+        self.assertEqual(state["pending_deeplinks"][0]["url"], "https://evil.example.com/sub/12345678")
+        bridge.dismiss_deeplink("https://evil.example.com/sub/12345678")
+        self.assertEqual(bridge.get_state()["pending_deeplinks"], [])
+
+        # 4. _subscription_active_fingerprint works (import json present)
+        self.assertIsInstance(bridge._subscription_active_fingerprint("https://example.com/sub"), list)
 
 
 if __name__ == "__main__":

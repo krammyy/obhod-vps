@@ -77,8 +77,80 @@ def _native_probe_target(server: dict) -> tuple[str, int, str] | None:
     return None
 
 
+def _native_internal_targets(server: dict) -> list[str]:
+    """Extract internal IPv4 targets (DNS / tunnel gateway) for active native WG/AWG/OpenVPN fallback ping."""
+    import ipaddress
+    native = core.native_protocol(server)
+    if not native:
+        return []
+    try:
+        cfg_path = core.native_path(server)
+        if not cfg_path.is_file():
+            return []
+        text = cfg_path.read_text(encoding="utf-8-sig")
+    except Exception:
+        return []
+
+    targets: list[str] = []
+    if native == "AmneziaWG":
+        for line in text.splitlines():
+            clean = line.partition("#")[0].strip()
+            low = clean.lower()
+            if low.startswith("dns") and "=" in clean:
+                for item in clean.partition("=")[2].split(","):
+                    item = item.strip()
+                    try:
+                        ip = ipaddress.IPv4Address(item)
+                        if str(ip) not in targets:
+                            targets.append(str(ip))
+                    except ValueError:
+                        continue
+            elif low.startswith("address") and "=" in clean:
+                for item in clean.partition("=")[2].split(","):
+                    item = item.strip()
+                    if ":" in item:
+                        continue
+                    try:
+                        iface = ipaddress.IPv4Interface(item)
+                        net_obj = iface.network
+                        if net_obj.prefixlen <= 30:
+                            gw = str(net_obj.network_address + 1)
+                            if gw != str(iface.ip) and gw not in targets:
+                                targets.append(gw)
+                    except ValueError:
+                        continue
+    elif native == "OpenVPN":
+        for line in text.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 3 and parts[0] == "dhcp-option" and parts[1].upper() == "DNS":
+                try:
+                    ip = ipaddress.IPv4Address(parts[2])
+                    if str(ip) not in targets:
+                        targets.append(str(ip))
+                except ValueError:
+                    continue
+    return targets
+
+
+def _is_native_tunnel_running(server: dict) -> bool:
+    native = core.native_protocol(server)
+    if native == "AmneziaWG":
+        try:
+            import obhod_awg
+            return bool(obhod_awg.is_running())
+        except Exception:
+            return False
+    if native == "OpenVPN":
+        try:
+            import obhod_openvpn
+            return bool(obhod_openvpn.is_running())
+        except Exception:
+            return False
+    return False
+
+
 def measure_server_latency(server: dict, timeout: float = 2.0) -> int | None:
-    """Measure direct RTT in ms to the server's endpoint (TCP for sing-box/OVPN-TCP, ICMP for WG/AWG/OVPN-UDP)."""
+    """Measure direct RTT in ms to the server's endpoint (TCP for sing-box/OVPN-TCP, ICMP + internal fallback for WG/AWG/OVPN-UDP)."""
     timeout_ms = max(200, int(round(float(timeout) * 1000)))
     ep = server_endpoint(server)
     if ep is not None:
@@ -92,7 +164,16 @@ def measure_server_latency(server: dict, timeout: float = 2.0) -> int | None:
         rtt = net.tcp_ping(host, port, timeout_ms=timeout_ms, bypass_tun=True)
         if rtt is not None:
             return rtt
-    return net.icmp_ping(host, timeout=timeout_ms)
+    rtt = net.icmp_ping(host, timeout=timeout_ms)
+    if rtt is not None:
+        return rtt
+    # Fallback when WAN ICMP is blocked on router/firewall: probe internal tunnel DNS/gateway if tunnel is active.
+    if server.get("enabled") and _is_native_tunnel_running(server):
+        for internal_ip in _native_internal_targets(server)[:3]:
+            internal_rtt = net.icmp_ping(internal_ip, timeout=min(timeout_ms, 1200))
+            if internal_rtt is not None:
+                return internal_rtt
+    return None
 
 
 def measure_all_servers(

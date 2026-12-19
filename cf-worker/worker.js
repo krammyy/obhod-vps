@@ -1,16 +1,18 @@
 /**
  * OBHOD Office Subscription Worker (Cloudflare Workers + KV)
  *
- * Public endpoint:
+ * Public endpoints:
  *   GET /sub/<token>  -> OBHOD Bundle v1 JSON (per-user + optional shared profiles)
  *   GET /health       -> { ok: true }
  *
- * Admin API (Authorization: Bearer <ADMIN_TOKEN>):
+ * Admin UI & API (Authorization: Bearer <ADMIN_TOKEN>):
+ *   GET    /admin
  *   GET    /admin/shared
  *   PUT    /admin/shared
  *   GET    /admin/users
  *   POST   /admin/users
  *   GET    /admin/users/<token>
+ *   GET    /admin/users/<token>/preview
  *   PUT    /admin/users/<token>
  *   DELETE /admin/users/<token>
  */
@@ -20,6 +22,17 @@ import { ADMIN_HTML } from "./admin_ui.js";
 const SHARED_KEY = "shared:config";
 const USER_PREFIX = "user:";
 const SEEN_PREFIX = "seen:";
+const MAX_ADMIN_BODY_BYTES = 512 * 1024;
+
+const ADMIN_HTML_HEADERS = {
+  "content-type": "text/html; charset=utf-8",
+  "cache-control": "no-store",
+  "x-frame-options": "DENY",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  "content-security-policy":
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'",
+};
 
 function jsonResponse(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data, null, 2), {
@@ -27,6 +40,8 @@ function jsonResponse(data, status = 200, extraHeaders = {}) {
     headers: {
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
       ...extraHeaders,
     },
   });
@@ -67,6 +82,30 @@ function validTokenFormat(token) {
   return typeof token === "string" && /^[a-zA-Z0-9_-]{8,96}$/.test(token);
 }
 
+async function readJsonBody(request) {
+  const text = await request.text();
+  if (new TextEncoder().encode(text).length > MAX_ADMIN_BODY_BYTES) {
+    return { error: "Payload too large", status: 413 };
+  }
+  try {
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { error: "Invalid JSON object", status: 400 };
+    }
+    return { data: parsed };
+  } catch {
+    return { error: "Invalid JSON body", status: 400 };
+  }
+}
+
+function pickAllowed(obj, allowedKeys) {
+  const out = {};
+  for (const k of allowedKeys) {
+    if (Object.prototype.hasOwnProperty.call(obj, k)) out[k] = obj[k];
+  }
+  return out;
+}
+
 async function getShared(env) {
   const raw = await env.SUBS_KV.get(SHARED_KEY, { type: "json" });
   if (raw && typeof raw === "object") return raw;
@@ -98,7 +137,6 @@ function mergeProfiles(userProfiles, sharedProfiles, excludeIds) {
     }
   };
 
-  // User profiles take precedence over shared profiles with the same id.
   add(userProfiles);
   if (Array.isArray(sharedProfiles)) {
     const filtered = sharedProfiles.filter((p) => !(p && typeof p === "object" && p.id && excluded.has(String(p.id))));
@@ -114,23 +152,13 @@ function mergeProfiles(userProfiles, sharedProfiles, excludeIds) {
   return combined;
 }
 
-async function handlePublicSub(request, env, ctx, token) {
-  if (!validTokenFormat(token)) {
-    return jsonResponse({ error: "Not found" }, 404);
-  }
-  const user = await env.SUBS_KV.get(USER_PREFIX + token, { type: "json" });
-  if (!user || user.active === false) {
-    return jsonResponse({ error: "Not found" }, 404);
-  }
-
-  const shared = await getShared(env);
+function buildUserBundle(user, shared) {
   const includeShared = user.include_shared !== false;
   const profiles = mergeProfiles(
     user.profiles || [],
     includeShared ? (shared.profiles || []) : [],
     user.exclude_shared_ids || [],
   );
-
   const title = (user.title || (user.name ? `Офисный VPN — ${user.name}` : shared.title || "Офисный VPN")).slice(0, 64);
   const updateInterval = Number(user.update_interval || shared.update_interval || 1);
   const updateIntervalMinutes = Number(user.update_interval_minutes || shared.update_interval_minutes || 30);
@@ -139,17 +167,29 @@ async function handlePublicSub(request, env, ctx, token) {
     ? user.fallback_urls
     : (Array.isArray(shared.fallback_urls) ? shared.fallback_urls : []);
 
-  const bundle = {
-    obhod_bundle: 1,
+  return {
     title,
-    update_interval: updateInterval,
-    update_interval_minutes: updateIntervalMinutes,
-    ...(fallbackUrls.length ? { fallback_urls: fallbackUrls } : {}),
-    ...(Object.keys(defaults).length ? { defaults } : {}),
-    profiles,
+    updateInterval,
+    bundle: {
+      obhod_bundle: 1,
+      title,
+      update_interval: updateInterval,
+      update_interval_minutes: updateIntervalMinutes,
+      ...(fallbackUrls.length ? { fallback_urls: fallbackUrls } : {}),
+      ...(Object.keys(defaults).length ? { defaults } : {}),
+      profiles,
+    },
   };
+}
 
-  // Record last-seen device info asynchronously without blocking response
+async function handlePublicSub(request, env, ctx, token) {
+  if (!validTokenFormat(token)) return jsonResponse({ error: "Not found" }, 404);
+  const user = await env.SUBS_KV.get(USER_PREFIX + token, { type: "json" });
+  if (!user || user.active === false) return jsonResponse({ error: "Not found" }, 404);
+
+  const shared = await getShared(env);
+  const { title, updateInterval, bundle } = buildUserBundle(user, shared);
+
   const seenRecord = {
     at: new Date().toISOString(),
     hwid: (request.headers.get("x-hwid") || "").slice(0, 64),
@@ -164,24 +204,27 @@ async function handlePublicSub(request, env, ctx, token) {
   });
 }
 
+const ALLOWED_SHARED_KEYS = [
+  "title", "update_interval", "update_interval_minutes", "fallback_urls", "defaults", "profiles",
+];
+const ALLOWED_USER_KEYS = [
+  "name", "note", "title", "active", "include_shared", "exclude_shared_ids",
+  "profiles", "defaults", "update_interval", "update_interval_minutes", "fallback_urls",
+];
+
 async function handleAdmin(request, env, url) {
-  if (!isAdmin(request, env)) {
-    return jsonResponse({ error: "Unauthorized" }, 401);
-  }
+  if (!isAdmin(request, env)) return jsonResponse({ error: "Unauthorized" }, 401);
   const path = url.pathname;
   const method = request.method;
 
   if (path === "/admin/shared") {
-    if (method === "GET") {
-      return jsonResponse(await getShared(env));
-    }
+    if (method === "GET") return jsonResponse(await getShared(env));
     if (method === "PUT") {
-      const body = await request.json().catch(() => null);
-      if (!body || typeof body !== "object") {
-        return jsonResponse({ error: "Invalid JSON body" }, 400);
-      }
+      const parsed = await readJsonBody(request);
+      if (parsed.error) return jsonResponse({ error: parsed.error }, parsed.status);
       const prev = await getShared(env);
-      const next = { ...prev, ...body, updated_at: new Date().toISOString() };
+      const patch = pickAllowed(parsed.data, ALLOWED_SHARED_KEYS);
+      const next = { ...prev, ...patch, updated_at: new Date().toISOString() };
       if (!Array.isArray(next.profiles)) next.profiles = [];
       await env.SUBS_KV.put(SHARED_KEY, JSON.stringify(next));
       return jsonResponse({ ok: true, shared: next });
@@ -203,6 +246,7 @@ async function handleAdmin(request, env, url) {
             token,
             subscription_url: `${url.origin}/sub/${token}`,
             name: u?.name || "",
+            note: u?.note || "",
             title: u?.title || "",
             active: u?.active !== false,
             include_shared: u?.include_shared !== false,
@@ -214,14 +258,20 @@ async function handleAdmin(request, env, url) {
       return jsonResponse({ users });
     }
     if (method === "POST") {
-      const body = await request.json().catch(() => ({}));
-      if (!body || typeof body !== "object") {
-        return jsonResponse({ error: "Invalid JSON body" }, 400);
-      }
+      const parsed = await readJsonBody(request);
+      if (parsed.error) return jsonResponse({ error: parsed.error }, parsed.status);
+      const body = parsed.data;
       const token = body.token && validTokenFormat(body.token) ? body.token : generateToken();
+      if (body.token) {
+        const exists = await env.SUBS_KV.get(USER_PREFIX + token);
+        if (exists !== null) {
+          return jsonResponse({ error: "Token already exists" }, 409);
+        }
+      }
       const record = {
-        name: String(body.name || "").trim(),
-        title: String(body.title || "").trim(),
+        name: String(body.name || "").trim().slice(0, 64),
+        note: String(body.note || "").trim().slice(0, 120),
+        title: String(body.title || "").trim().slice(0, 64),
         active: body.active !== false,
         include_shared: body.include_shared !== false,
         exclude_shared_ids: Array.isArray(body.exclude_shared_ids) ? body.exclude_shared_ids : [],
@@ -233,52 +283,44 @@ async function handleAdmin(request, env, url) {
         updated_at: new Date().toISOString(),
       };
       await env.SUBS_KV.put(USER_PREFIX + token, JSON.stringify(record));
-      return jsonResponse(
-        { ok: true, token, subscription_url: `${url.origin}/sub/${token}`, user: record },
-        201,
-      );
+      return jsonResponse({ ok: true, token, subscription_url: `${url.origin}/sub/${token}`, user: record }, 201);
     }
     return jsonResponse({ error: "Method not allowed" }, 405);
+  }
+
+  const previewMatch = path.match(/^\/admin\/users\/([^/]+)\/preview$/);
+  if (previewMatch && method === "GET") {
+    const token = previewMatch[1];
+    if (!validTokenFormat(token)) return jsonResponse({ error: "Invalid token" }, 400);
+    const user = await env.SUBS_KV.get(USER_PREFIX + token, { type: "json" });
+    if (!user) return jsonResponse({ error: "User not found" }, 404);
+    const shared = await getShared(env);
+    const { bundle } = buildUserBundle(user, shared);
+    return jsonResponse(bundle);
   }
 
   const userMatch = path.match(/^\/admin\/users\/([^/]+)$/);
   if (userMatch) {
     const token = userMatch[1];
-    if (!validTokenFormat(token)) {
-      return jsonResponse({ error: "Invalid token" }, 400);
-    }
+    if (!validTokenFormat(token)) return jsonResponse({ error: "Invalid token" }, 400);
     if (method === "GET") {
       const [u, seen] = await Promise.all([
         env.SUBS_KV.get(USER_PREFIX + token, { type: "json" }),
         env.SUBS_KV.get(SEEN_PREFIX + token, { type: "json" }),
       ]);
       if (!u) return jsonResponse({ error: "User not found" }, 404);
-      return jsonResponse({
-        token,
-        subscription_url: `${url.origin}/sub/${token}`,
-        user: u,
-        last_seen: seen || null,
-      });
+      return jsonResponse({ token, subscription_url: `${url.origin}/sub/${token}`, user: u, last_seen: seen || null });
     }
     if (method === "PUT") {
-      const body = await request.json().catch(() => null);
-      if (!body || typeof body !== "object") {
-        return jsonResponse({ error: "Invalid JSON body" }, 400);
-      }
-      const prev = (await env.SUBS_KV.get(USER_PREFIX + token, { type: "json" })) || {};
-      const next = {
-        ...prev,
-        ...body,
-        updated_at: new Date().toISOString(),
-      };
+      const prev = await env.SUBS_KV.get(USER_PREFIX + token, { type: "json" });
+      if (!prev) return jsonResponse({ error: "User not found" }, 404);
+      const parsed = await readJsonBody(request);
+      if (parsed.error) return jsonResponse({ error: parsed.error }, parsed.status);
+      const patch = pickAllowed(parsed.data, ALLOWED_USER_KEYS);
+      const next = { ...prev, ...patch, updated_at: new Date().toISOString() };
       if (!Array.isArray(next.profiles)) next.profiles = [];
       await env.SUBS_KV.put(USER_PREFIX + token, JSON.stringify(next));
-      return jsonResponse({
-        ok: true,
-        token,
-        subscription_url: `${url.origin}/sub/${token}`,
-        user: next,
-      });
+      return jsonResponse({ ok: true, token, subscription_url: `${url.origin}/sub/${token}`, user: next });
     }
     if (method === "DELETE") {
       await Promise.all([
@@ -300,13 +342,7 @@ export default {
       return jsonResponse({ ok: true, service: "obhod-subs" });
     }
     if ((url.pathname === "/admin" || url.pathname === "/admin/") && request.method === "GET") {
-      return new Response(ADMIN_HTML, {
-        status: 200,
-        headers: {
-          "content-type": "text/html; charset=utf-8",
-          "cache-control": "no-store",
-        },
-      });
+      return new Response(ADMIN_HTML, { status: 200, headers: ADMIN_HTML_HEADERS });
     }
     const subMatch = url.pathname.match(/^\/sub\/([^/]+)$/);
     if (subMatch && request.method === "GET") {

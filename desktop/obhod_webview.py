@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 import inspect
+import json
 import os
 from pathlib import Path
 import shutil
@@ -49,6 +50,7 @@ class ObhodBridge:
         self._session_rx = 0
         self._session_tx = 0
         self._last_net_raw: tuple[int, int] | None = None
+        self._pending_deeplinks: list[dict] = []
         core.set_log_sink(self._on_log)
         core.emit_log(f"OBHOD v{core.APP_VERSION} запущен", "INFO")
 
@@ -118,11 +120,63 @@ class ObhodBridge:
         threading.Thread(target=self._telemetry_loop, daemon=True).start()
         threading.Thread(target=self._auto_refresh_subscriptions, daemon=True).start()
 
+    def _process_pending_deeplinks(self) -> None:
+        """Move queued obhod:// links into pending confirmation list (never auto-execute without user consent)."""
+        items = core.consume_pending_deep_links()
+        if not items:
+            return
+        added = 0
+        with self._lock:
+            existing_urls = {str(x.get("url") or "") for x in self._pending_deeplinks}
+            for item in items:
+                u = str(item.get("url") or "").strip()
+                if u.startswith("https://") and u not in existing_urls:
+                    self._pending_deeplinks.append(item)
+                    existing_urls.add(u)
+                    added += 1
+        if added:
+            core.emit_log("Получена ссылка obhod:// — требуется подтверждение пользователя", "INFO")
+
+    def confirm_deeplink(self, url: str) -> dict:
+        target = None
+        with self._lock:
+            for idx, item in enumerate(self._pending_deeplinks):
+                if str(item.get("url") or "") == url:
+                    target = self._pending_deeplinks.pop(idx)
+                    break
+        if target is None:
+            return {"ok": False, "error": "Ссылка уже обработана или отменена"}
+        try:
+            if target.get("theme"):
+                self.set_theme(target["theme"])
+            sub_url = str(target.get("url") or "").strip()
+            count, entry = core.refresh_subscription(sub_url, enable_auto_if_none=True)
+            core.emit_log(f"Подписка «{entry.get('name', sub_url)}» добавлена по ссылке obhod:// ({count} серверов)", "OK")
+            if target.get("connect") or any(s.get("enabled") for s in core.list_servers()):
+                with self._tunnel_lock:
+                    core.start_multi_obhod(active_overrides=self._failover.overrides())
+                    net.reset_tunnel_probe()
+                    self._sync_session_state(any(s.get("enabled") for s in core.list_servers()))
+            return {"ok": True, "count": count, "subscription": entry}
+        except Exception as exc:
+            core.emit_log(f"Ошибка добавления подписки по obhod://: {exc}", "ERR")
+            return {"ok": False, "error": str(exc)}
+
+    def dismiss_deeplink(self, url: str) -> dict:
+        with self._lock:
+            self._pending_deeplinks = [x for x in self._pending_deeplinks if str(x.get("url") or "") != url]
+        core.emit_log("Импорт по ссылке obhod:// отменён пользователем", "INFO")
+        return {"ok": True}
+
     def _auto_refresh_subscriptions(self) -> None:
-        if self._stop_evt.wait(3.0):
+        if self._stop_evt.wait(1.5):
             return
         try:
             core.apply_bootstrap_if_present()
+        except Exception:
+            pass
+        try:
+            self._process_pending_deeplinks()
         except Exception:
             pass
         while not self._stop_evt.is_set():
@@ -162,6 +216,10 @@ class ObhodBridge:
 
     def _telemetry_loop(self) -> None:
         while not self._stop_evt.is_set():
+            try:
+                self._process_pending_deeplinks()
+            except Exception:
+                pass
             try:
                 try:
                     rtt, host = net.probe_tunnel_http(timeout_ms=2200)
@@ -240,11 +298,13 @@ class ObhodBridge:
             seq = self._log_seq
             logs = list(self._logs) if seq != last_log_seq else None
             latencies = dict(self._latencies)
+            pending_dl = list(self._pending_deeplinks)
         res = {
             "telemetry": self._telemetry_snapshot(),
             "overrides": self._failover.overrides(),
             "latencies": latencies,
             "log_seq": seq,
+            "pending_deeplinks": pending_dl,
         }
         if logs is not None:
             res["logs"] = logs
@@ -264,6 +324,14 @@ class ObhodBridge:
                     raw_cfg = core.native_path(s).read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     raw_cfg = ""
+            is_native = bool(core.native_protocol(s))
+            is_split_tunnel = False
+            if is_native and raw_cfg and "awg_id" in s:
+                try:
+                    import obhod_awg
+                    is_split_tunnel = not obhod_awg._is_full_tunnel_allowed_ips(raw_cfg)
+                except Exception:
+                    pass
             vpns.append({
                 "id": s.get("id", ""),
                 "name": s.get("name", ""),
@@ -281,10 +349,13 @@ class ObhodBridge:
                 "sub_url": str((s.get("profile_options") or {}).get("subscription_url") or s.get("auto_select_group") or ""),
                 "group": str((s.get("profile_options") or {}).get("group") or ""),
                 "is_auto": bool(core.is_auto_select(s)),
+                "is_native": is_native,
+                "is_split_tunnel": is_split_tunnel,
             })
         with self._lock:
             logs = list(self._logs)
             seq = self._log_seq
+            pending_dl = list(self._pending_deeplinks)
         return {
             "version": core.APP_VERSION,
             "frameless": False,
@@ -297,6 +368,7 @@ class ObhodBridge:
             "logs": logs,
             "log_seq": seq,
             "overrides": self._failover.overrides(),
+            "pending_deeplinks": pending_dl,
         }
 
     def set_theme(self, theme: str) -> dict:
@@ -636,18 +708,39 @@ class ObhodBridge:
         core.emit_log(f"Пинг группы обновлён ({len(res)} профилей)", "INFO")
         return {"ok": True, "latencies": res}
 
+    def _subscription_active_fingerprint(self, url: str) -> list[tuple]:
+        fp: list[tuple] = []
+        for s in core.list_servers():
+            if not s.get("enabled"):
+                continue
+            if (s.get("profile_options") or {}).get("subscription_url") != url and s.get("auto_select_group") != url:
+                continue
+            native_hash = ""
+            if core.native_protocol(s):
+                try:
+                    native_hash = core.native_path(s).read_text(encoding="utf-8-sig")
+                except Exception:
+                    native_hash = ""
+            fp.append((
+                str(s.get("id") or ""),
+                str(s.get("host") or ""),
+                json.dumps(s.get("outbound"), sort_keys=True) if s.get("outbound") else "",
+                native_hash,
+                str(s.get("vpn_mode") or "all"),
+            ))
+        return fp
+
     def refresh_subscription(self, url: str) -> dict:
         try:
+            before_fp = self._subscription_active_fingerprint(url)
             count, entry = core.refresh_subscription(url)
-            any_on = any(
-                s.get("enabled") for s in core.list_servers()
-                if (s.get("profile_options") or {}).get("subscription_url") == url
-                or s.get("auto_select_group") == url
-            )
-            if any_on:
+            after_fp = self._subscription_active_fingerprint(url)
+            any_on = bool(after_fp)
+            if (any_on or before_fp) and before_fp != after_fp:
                 with self._tunnel_lock:
                     core.start_multi_obhod(active_overrides=self._failover.overrides())
                     net.reset_tunnel_probe()
+                    core.emit_log("Активный туннель перезапущен с обновлённой конфигурацией", "INFO")
             core.emit_log(f"Подписка «{entry.get('name', url)}» обновлена ({count} серверов)", "OK")
             return {"ok": True, "count": count, "subscription": entry}
         except Exception as exc:

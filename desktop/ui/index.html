@@ -726,7 +726,7 @@
       <div style="min-width: 0;">
         <div class="brand-row">
           <span class="brand-title">OBHOD</span>
-          <span id="appVersionBadge" class="badge">v3.1.1</span>
+          <span id="appVersionBadge" class="badge">v3.1.2</span>
         </div>
         <div id="headerSummary" class="o-muted" style="font-size: 12px; margin-top: 2px;">Загрузка…</div>
       </div>
@@ -1000,13 +1000,16 @@
             <textarea id="edRules" rows="3" class="o-input o-mono" style="width: 100%; resize: vertical;"
                       placeholder="youtube.com&#10;googlevideo.com&#10;10.20.0.0/16"></textarea>
           </div>
-          <div style="display: flex; flex-direction: column; gap: 4px;">
+          <div id="edAppsWrap" style="display: flex; flex-direction: column; gap: 4px;">
             <div style="display: flex; align-items: center; justify-content: space-between;">
               <label class="o-muted" style="font-size: 11px;">Приложения</label>
               <span id="edAppsCount" class="o-mono o-muted" style="font-size: 10px;">0 выбрано</span>
             </div>
             <div id="edAppsList" class="apps-box"></div>
           </div>
+        </div>
+        <div id="edNativeHint" class="hint-box hidden">
+          Для WireGuard / AmneziaWG / OpenVPN выбор приложений не поддерживается. Если в конфиге указаны офисные подсети (split-tunnel), режим «Весь трафик» сохраняет их автоматически и не забирает обычный интернет.
         </div>
       </div>
 
@@ -1117,12 +1120,32 @@
     </div>
   </div>
 
+  <!-- Deep-Link Confirmation Modal (prevents silent 1-click hijacking) -->
+  <div id="deeplinkModal" class="modal-backdrop hidden" style="z-index: 70;">
+    <div class="modal" style="max-width: 480px; display: flex; flex-direction: column; gap: 12px;">
+      <div class="modal-head">
+        <strong style="font-size: 14px;">Добавить подписку по ссылке?</strong>
+        <button type="button" class="o-btn o-btn-sm" onclick="dismissPendingDeeplink()">✕</button>
+      </div>
+      <div class="o-muted" style="font-size: 12.5px;">
+        Внешнее приложение передало ссылку <span class="o-mono">obhod://</span>. Подтвердите только если доверяете источнику:
+      </div>
+      <div id="dlHostBox" class="o-mono" style="font-size: 13px; font-weight: 700;"></div>
+      <div id="dlUrlBox" class="o-mono o-muted" style="font-size: 11px; word-break: break-all; background: var(--o-surface-2); border: 1px solid var(--o-border); border-radius: 3px; padding: 8px;"></div>
+      <div id="dlConnectNote" class="hint-box hidden">После добавления подписка будет подключена автоматически.</div>
+      <div style="display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 8px; border-top: 1px solid var(--o-border);">
+        <button type="button" class="o-btn" onclick="dismissPendingDeeplink()">Отмена</button>
+        <button id="btnConfirmDl" type="button" class="o-btn-inv" onclick="confirmPendingDeeplink()">Добавить</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
 </div>
 
 <script>
   let state = {
-    version: "3.1.1",
+    version: "3.1.2",
     custom_groups: [],
     subscriptions: [],
     vpns: [],
@@ -1419,8 +1442,8 @@
   }
 
   function renderHeader() {
-    document.getElementById("appVersionBadge").textContent = "v" + (state.version || "3.1.1");
-    document.getElementById("updateCurVer").textContent = "v" + (state.version || "3.1.1");
+    document.getElementById("appVersionBadge").textContent = "v" + (state.version || "3.1.2");
+    document.getElementById("updateCurVer").textContent = "v" + (state.version || "3.1.2");
     const active = state.vpns.filter(v => v.enabled);
     const strictKs = state.vpns.some(v => !v.enabled && v.kill_switch && v.kill_switch_strict_when_off);
     const onBak = active.filter(v => state.overrides && state.overrides[v.id]);
@@ -1647,6 +1670,7 @@
     if (badgesEl) {
       const parts = [];
       if (!v.is_auto) parts.push(`<span class="sub-tag">${escapeHtml(_shortProto(v.proto))}</span>`);
+      if (v.is_split_tunnel && v.mode === "all") parts.push(`<span class="sub-tag">Split-tunnel</span>`);
       if (v.mode === "only") parts.push(`<span class="sub-tag">Только</span>`);
       else if (v.mode === "except") parts.push(`<span class="sub-tag">Кроме</span>`);
       if (v.kill_switch) {
@@ -2110,13 +2134,21 @@
     });
   }
 
+  function _isNativeProtoSelected() {
+    const p = String(document.getElementById("edProto").value || "").toLowerCase();
+    return p === "wireguard" || p === "amneziawg" || p === "openvpn";
+  }
+
   function syncEditorModes() {
     document.querySelectorAll(".ed-mode-btn").forEach(b => {
       b.className = "ed-mode-btn " + (b.dataset.mode === editorMode ? "o-btn-inv" : "o-btn");
     });
     const isAll = editorMode === "all";
+    const isNative = _isNativeProtoSelected();
     document.getElementById("edRulesWrap").classList.toggle("hidden", isAll);
-    document.getElementById("btnPickApp").classList.toggle("hidden", isAll);
+    document.getElementById("edAppsWrap").classList.toggle("hidden", isAll || isNative);
+    document.getElementById("btnPickApp").classList.toggle("hidden", isAll || isNative);
+    document.getElementById("edNativeHint").classList.toggle("hidden", !isNative);
     if (!isAll) {
       document.getElementById("edRulesLabel").textContent = editorMode === "except"
         ? "Исключения: домены / IP (пойдут напрямую)"
@@ -2162,6 +2194,7 @@
     document.getElementById("edConfigWrap").classList.toggle("hidden", isVps);
     document.getElementById("edVpsWrap").classList.toggle("hidden", !isVps);
     document.getElementById("btnSaveEditor").textContent = isVps ? "Развернуть VPS" : "Сохранить";
+    syncEditorModes();
   }
 
   document.getElementById("edProto").addEventListener("change", syncProtoFields);
@@ -2393,6 +2426,9 @@
             }
           });
         }
+        if (tick.pending_deeplinks && tick.pending_deeplinks.length) {
+          showPendingDeeplink(tick.pending_deeplinks[0]);
+        }
         renderTelemetry();
         if (vpnChanged) {
           renderVpnList();
@@ -2408,8 +2444,40 @@
     }
   }
 
+  let _activeDeeplinkUrl = "";
+  function showPendingDeeplink(item) {
+    if (!item || !item.url || _activeDeeplinkUrl === item.url) return;
+    _activeDeeplinkUrl = item.url;
+    let host = item.url;
+    try { host = new URL(item.url).host; } catch (_e) {}
+    document.getElementById("dlHostBox").textContent = host;
+    document.getElementById("dlUrlBox").textContent = item.url;
+    document.getElementById("dlConnectNote").classList.toggle("hidden", !item.connect);
+    document.getElementById("btnConfirmDl").textContent = item.connect ? "Добавить и подключить" : "Добавить";
+    document.getElementById("deeplinkModal").classList.remove("hidden");
+  }
+  window.confirmPendingDeeplink = async () => {
+    const url = _activeDeeplinkUrl;
+    if (!url || !api()) return;
+    document.getElementById("deeplinkModal").classList.add("hidden");
+    _activeDeeplinkUrl = "";
+    const res = await api().confirm_deeplink(url);
+    if (res && res.ok) showToast("Подписка добавлена");
+    else showToast((res && res.error) || "Не удалось добавить подписку");
+    await refreshState();
+  };
+  window.dismissPendingDeeplink = async () => {
+    const url = _activeDeeplinkUrl;
+    document.getElementById("deeplinkModal").classList.add("hidden");
+    _activeDeeplinkUrl = "";
+    if (url && api()) await api().dismiss_deeplink(url);
+  };
+
   window.addEventListener("pywebviewready", async () => {
     await refreshState();
+    if (state.pending_deeplinks && state.pending_deeplinks.length) {
+      showPendingDeeplink(state.pending_deeplinks[0]);
+    }
     clearTimeout(tickTimer);
     tickTimer = setTimeout(runLiveTick, 2500);
   });

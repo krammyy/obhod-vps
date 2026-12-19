@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import TypeGuard
 
 APP_NAME = "OBHOD"
-APP_VERSION = "3.1.1"
+APP_VERSION = "3.1.2"
 DEVELOPER = "krammy"
 BUNDLED_SERVER_FILE = "server.json"
 TUN_NAME = "obh"
@@ -1137,7 +1137,7 @@ def save_custom_group(
     # Maintain Auto-Select (urltest) node if enabled and >=2 sing-box members
     sb_members = [m for m in actual_members if not native_protocol(m)]
     data["servers"] = [s for s in data["servers"] if s.get("auto_select_group") != gid]
-    if auto_select and len(sb_members) >= 2:
+    if auto_select and len(actual_members) >= 2:
         auto_node: dict = {
             "id": prev_auto["id"] if prev_auto and prev_auto.get("id") else new_server_id(),
             "name": "Авто выбор",
@@ -1261,9 +1261,8 @@ def refresh_subscription(
     ]
     any_enabled_before = any(s.get("enabled") for s in data["servers"])
 
-    sb_count = sum(1 for s in fetched if not s.get("_native_protocol") and not native_protocol(s))
     new_group: list[dict] = []
-    if allow_auto_select and sb_count >= 2:
+    if allow_auto_select and len(fetched) >= 2:
         auto_rec: dict = {
             "id": new_server_id(),
             "name": "Авто выбор",
@@ -1314,9 +1313,16 @@ def refresh_subscription(
             srv["kill_switch"] = bool(default_ks)
             srv["kill_switch_scope"] = "all" if default_ks_scope == "all" else "vpn_rules"
             srv["kill_switch_strict_when_off"] = bool(default_ks_strict)
-            if enable_auto_if_none and sb_count < 2 and idx == 0 and not any_enabled_before:
+            if enable_auto_if_none and len(fetched) == 1 and idx == 0 and not any_enabled_before:
                 srv["enabled"] = True
         new_group.append(srv)
+
+    # Smart hot-reload: if a previously enabled server in this subscription was removed,
+    # automatically enable the group's Auto-Select node (or highest-priority remaining server).
+    prev_group_was_enabled = any(s.get("enabled") for s in prev_group)
+    new_group_has_enabled = any(s.get("enabled") for s in new_group)
+    if prev_group_was_enabled and not new_group_has_enabled and new_group:
+        new_group[0]["enabled"] = True
 
     for old_srv in prev_group:
         if native_protocol(old_srv):
@@ -1379,6 +1385,68 @@ def apply_bootstrap_if_present() -> dict | None:
     settings["bootstrap_applied"] = True
     save_settings(settings)
     return applied
+
+
+def parse_deep_link(uri: str) -> dict | None:
+    """Parse obhod://subscribe?url=https://...&theme=classic&connect=1 deep-links."""
+    from urllib.parse import parse_qs, urlsplit
+    raw = str(uri or "").strip()
+    if not raw.lower().startswith("obhod://"):
+        return None
+    parts = urlsplit(raw)
+    action = (parts.netloc or parts.path.lstrip("/")).lower()
+    if action not in ("subscribe", "sub", "add", "import"):
+        return None
+    qs = parse_qs(parts.query, keep_blank_values=False)
+    url = str((qs.get("url") or [""])[0]).strip()
+    if not url.startswith("https://"):
+        return None
+    theme = str((qs.get("theme") or [""])[0]).strip().lower()
+    if theme == "graphite":
+        theme = "classic"
+    if theme not in ("dark", "light", "classic"):
+        theme = ""
+    connect = str((qs.get("connect") or ["0"])[0]).strip().lower() in ("1", "true", "yes")
+    name = str((qs.get("name") or [""])[0]).strip()[:64]
+    return {"action": "subscribe", "url": url, "theme": theme, "connect": connect, "name": name}
+
+
+def _pending_deeplink_path() -> Path:
+    return plat.app_dir() / "pending_deeplink.json"
+
+
+def queue_deep_link(uri: str) -> bool:
+    """Validate and queue an obhod:// deep-link for the running (or starting) OBHOD instance."""
+    parsed = parse_deep_link(uri)
+    if not parsed:
+        return False
+    p = _pending_deeplink_path()
+    try:
+        existing = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else []
+        if not isinstance(existing, list):
+            existing = []
+    except Exception:
+        existing = []
+    existing.append(parsed)
+    _write_json(p, existing[-10:])
+    return True
+
+
+def consume_pending_deep_links() -> list[dict]:
+    """Read and clear queued obhod:// deep-links."""
+    p = _pending_deeplink_path()
+    if not p.is_file():
+        return []
+    try:
+        items = json.loads(p.read_text(encoding="utf-8"))
+        p.unlink(missing_ok=True)
+        return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+    except Exception:
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return []
 
 
 def active_server() -> dict:
@@ -2570,8 +2638,39 @@ def build_multi_config(
     }
 
 
+def _resolve_cross_engine_auto(
+    auto_srv: dict,
+    all_servers: list[dict],
+    latencies: dict[str, int | None] | None = None,
+) -> tuple[str, dict | None]:
+    """Resolve an Auto-Select node across sing-box and native engines (WireGuard/AmneziaWG/OpenVPN)."""
+    sub_url = str(auto_srv.get("auto_select_group") or "")
+    members = [
+        s for s in all_servers
+        if not is_auto_select(s)
+        and (s.get("profile_options") or {}).get("subscription_url") == sub_url
+    ]
+    if not members:
+        return "empty", None
+    has_native = any(native_protocol(m) for m in members)
+    if not has_native:
+        return "singbox_urltest", auto_srv
+    import obhod_failover as failover
+    lats = latencies if latencies is not None else failover.measure_all_servers(members, timeout=1.5)
+    chosen = failover.pick_best_server(members, lats, mode="failover")
+    if chosen is None:
+        return "empty", None
+    if native_protocol(chosen):
+        merged = dict(chosen)
+        for k in ("vpn_mode", "vpn_rules", "kill_switch", "kill_switch_scope"):
+            if k in auto_srv:
+                merged[k] = auto_srv[k]
+        return "native", merged
+    return "singbox_member", chosen
+
+
 def start_multi_obhod(active_overrides: dict[str, str] | None = None) -> tuple[bool, str]:
-    """Start or reconcile all currently enabled VPNs (sing-box multi-tunnel + optional native)."""
+    """Start or reconcile all currently enabled VPNs (sing-box multi-tunnel + native + cross-engine Auto-Select)."""
     assert plat is not None
     all_servers = list_servers()
     enabled = [s for s in all_servers if s.get("enabled")]
@@ -2579,6 +2678,7 @@ def start_multi_obhod(active_overrides: dict[str, str] | None = None) -> tuple[b
         s for s in all_servers
         if not s.get("enabled")
         and not native_protocol(s)
+        and not is_auto_select(s)
         and s.get("kill_switch")
         and s.get("kill_switch_strict_when_off")
     ]
@@ -2586,13 +2686,39 @@ def start_multi_obhod(active_overrides: dict[str, str] | None = None) -> tuple[b
         stop_obhod()
         return True, "Все VPN выключены"
 
-    sb_enabled = [s for s in enabled if not native_protocol(s)]
-    native_enabled = [s for s in enabled if native_protocol(s)]
+    overrides = dict(active_overrides or {})
+    sb_enabled: list[dict] = []
+    native_enabled: list[dict] = []
+    effective_servers = [dict(s) for s in all_servers]
+    eff_by_id = {str(s.get("id") or ""): s for s in effective_servers}
+
+    for srv in enabled:
+        sid = str(srv.get("id") or "")
+        if is_auto_select(srv):
+            kind, picked = _resolve_cross_engine_auto(srv, all_servers)
+            if kind == "native" and picked is not None:
+                native_enabled.append(picked)
+                if sid in eff_by_id:
+                    eff_by_id[sid]["enabled"] = False
+                emit_log(f"Авто выбор → {picked.get('name', '')} ({vpn_protocol_label(picked)})", "INFO")
+            elif kind == "singbox_member" and picked is not None:
+                overrides[sid] = str(picked.get("id") or "")
+                sb_enabled.append(srv)
+                emit_log(f"Авто выбор → {picked.get('name', '')} ({vpn_protocol_label(picked)})", "INFO")
+            elif kind == "singbox_urltest":
+                sb_enabled.append(srv)
+            else:
+                if sid in eff_by_id:
+                    eff_by_id[sid]["enabled"] = False
+        elif native_protocol(srv):
+            native_enabled.append(srv)
+        else:
+            sb_enabled.append(srv)
 
     # Start sing-box multi-tunnel if any sing-box VPNs are enabled or strict-locked by Kill Switch
     if sb_enabled or strict_locked:
         try:
-            cfg_dict = build_multi_config(all_servers, active_overrides=active_overrides)
+            cfg_dict = build_multi_config(effective_servers, active_overrides=overrides)
             cfg = config_file()
             _write_json(cfg, cfg_dict)
         except Exception as exc:
@@ -2611,7 +2737,25 @@ def start_multi_obhod(active_overrides: dict[str, str] | None = None) -> tuple[b
     else:
         plat.stop_singbox()
 
-    # Start native VPNs (AmneziaWG / OpenVPN) if enabled
+    # Stop any native engine that is no longer enabled
+    want_ovpn = any("ovpn_id" in nv for nv in native_enabled)
+    want_awg = any("awg_id" in nv for nv in native_enabled)
+    if not want_ovpn:
+        try:
+            import obhod_openvpn
+            if obhod_openvpn.is_running():
+                obhod_openvpn.stop()
+        except Exception:
+            pass
+    if not want_awg:
+        try:
+            import obhod_awg
+            if obhod_awg.is_running():
+                obhod_awg.stop()
+        except Exception:
+            pass
+
+    # Start native VPNs (WireGuard / AmneziaWG / OpenVPN) if enabled
     for nv in native_enabled:
         mode_map = {"all": "vpn", "except": "vpn_minus", "only": "vpn_plus"}
         nmode = mode_map.get(nv.get("vpn_mode") or "all", "vpn")

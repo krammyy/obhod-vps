@@ -54,6 +54,12 @@ Source: "openvpn-notice.txt"; DestDir: "{app}\openvpn"; Flags: ignoreversion
 Name: "{autoprograms}\OBHOD"; Filename: "{app}\OBHOD.exe"; WorkingDir: "{app}"; AppUserModelID: "OBHOD.Client"
 Name: "{autodesktop}\OBHOD"; Filename: "{app}\OBHOD.exe"; WorkingDir: "{app}"; AppUserModelID: "OBHOD.Client"; Tasks: desktopicon
 
+[Registry]
+Root: HKCR; Subkey: "obhod"; ValueType: string; ValueName: ""; ValueData: "URL:OBHOD Protocol"; Flags: uninsdeletekey
+Root: HKCR; Subkey: "obhod"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCR; Subkey: "obhod\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\OBHOD.exe"",0"
+Root: HKCR; Subkey: "obhod\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\OBHOD.exe"" ""%1"""
+
 [Run]
 Filename: "{app}\OBHOD.exe"; Description: "{cm:LaunchProgram,OBHOD}"; Flags: nowait postinstall skipifsilent; Check: CanLaunch
 

@@ -42,10 +42,11 @@ cat > "$PKG/usr/share/applications/obhod-vps.desktop" <<'DESK'
 Type=Application
 Name=OBHOD
 Comment=Кроссплатформенный VPN-клиент OBHOD
-Exec=obhod-vps
+Exec=obhod-vps %u
 Icon=obhod-vps
 Terminal=false
 Categories=Network;
+MimeType=x-scheme-handler/obhod;
 DESK
 
 SIZE=$(du -sk "$PKG" | cut -f1)

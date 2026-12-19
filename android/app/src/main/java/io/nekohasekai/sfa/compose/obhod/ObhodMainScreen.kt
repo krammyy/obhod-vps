@@ -272,26 +272,23 @@ fun ObhodMainScreen(
                             .size(15.dp)
                             .rotate(if (isPinging) spinDeg else 0f),
                     ) {
-                        val sw = 1.85.dp.toPx()
-                        val pad = sw / 2f + 0.6.dp.toPx()
-                        val arcSize = Size(size.width - pad * 2f, size.height - pad * 2f)
+                        // Exact 1:1 match with Desktop SVG (viewBox 0 0 24 24):
+                        // <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
+                        val s = minOf(size.width, size.height) / 24f
+                        val sw = 2.1f * s
                         drawArc(
                             color = icoColor,
-                            startAngle = -55f,
-                            sweepAngle = 295f,
+                            startAngle = 0f,
+                            sweepAngle = 315f,
                             useCenter = false,
-                            topLeft = Offset(pad, pad),
-                            size = arcSize,
+                            topLeft = Offset(3f * s, 3f * s),
+                            size = Size(18f * s, 18f * s),
                             style = Stroke(width = sw, cap = StrokeCap.Round),
                         )
-                        // Crisp arrowhead at top-right of the arc
-                        val tipX = size.width - pad
-                        val tipY = pad + arcSize.height * 0.28f
-                        val arrowLen = 3.8.dp.toPx()
                         val arrowPath = Path().apply {
-                            moveTo(tipX, tipY - arrowLen)
-                            lineTo(tipX, tipY)
-                            lineTo(tipX - arrowLen, tipY)
+                            moveTo(21f * s, 3f * s)
+                            lineTo(21f * s, 9f * s)
+                            lineTo(15f * s, 9f * s)
                         }
                         drawPath(
                             path = arrowPath,
