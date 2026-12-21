@@ -1836,6 +1836,9 @@ def build_outbounds(server: dict, transport: str) -> tuple[list[dict], str]:
     if transport == "ss" and not ss:
         transport = "hy2"
     hosts = server_hosts(server) or [server["host"]]
+    # On multi-IP OBHOD VPS servers, keep Hysteria2 (QUIC/UDP + Salamander obfs)
+    # in the auto urltest pool so TSPU-throttled Shadowsocks TCP cannot hijack traffic.
+    include_ss = bool(ss) and (transport == "ss" or (transport == "auto" and (not hy2 or len(hosts) == 1)))
     for h_idx, host in enumerate(hosts):
         suffix = "" if h_idx == 0 else f"-{h_idx}"
         if hy2 and transport in ("auto", "hy2"):
@@ -1849,7 +1852,7 @@ def build_outbounds(server: dict, transport: str) -> tuple[list[dict], str]:
             if hy2.get("obfs"):
                 item["obfs"] = {"type": "salamander", "password": hy2["obfs"]}
             outbounds.append(item)
-        if ss and transport in ("auto", "ss"):
+        if include_ss:
             outbounds.append({
                 "type": "shadowsocks", "tag": f"ss{suffix}", "server": host, "server_port": int(ss["port"]),
                 "method": ss.get("method") or "aes-256-gcm", "password": ss["password"],
@@ -1860,8 +1863,8 @@ def build_outbounds(server: dict, transport: str) -> tuple[list[dict], str]:
         outbounds.append({
             "type": "urltest", "tag": "auto", "outbounds": tags,
             "url": "https://1.1.1.1/cdn-cgi/trace",
-            "interval": "30s" if len(hosts) > 1 else "3m",
-            "tolerance": 80,
+            "interval": "2m" if len(hosts) > 1 else "3m",
+            "tolerance": 50 if len(hosts) > 1 else 80,
             "idle_timeout": "5m", "interrupt_exist_connections": False,
         })
         final = "auto"

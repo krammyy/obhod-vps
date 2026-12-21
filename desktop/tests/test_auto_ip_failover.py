@@ -59,10 +59,17 @@ class AutoIpFailoverTests(unittest.TestCase):
         hy2_hosts = [o["server"] for o in obs if o.get("type") == "hysteria2"]
         ss_hosts = [o["server"] for o in obs if o.get("type") == "shadowsocks"]
         self.assertEqual(hy2_hosts, ["185.184.120.240", "185.184.120.241", "77.239.99.215"])
-        self.assertEqual(ss_hosts, ["185.184.120.240", "185.184.120.241", "77.239.99.215"])
+        self.assertEqual(ss_hosts, [])
         ut = next(o for o in obs if o.get("type") == "urltest")
-        self.assertEqual(ut["interval"], "30s")
-        self.assertEqual(len(ut["outbounds"]), 6)
+        self.assertEqual(ut["interval"], "2m")
+        self.assertEqual(len(ut["outbounds"]), 3)
+
+        obs_ss, final_ss = core.build_outbounds(srv, "ss")
+        self.assertEqual(final_ss, "auto")
+        self.assertEqual(
+            [o["server"] for o in obs_ss if o.get("type") == "shadowsocks"],
+            ["185.184.120.240", "185.184.120.241", "77.239.99.215"],
+        )
 
     def test_build_multi_config_excludes_all_hosts_and_routes_sync_vip(self) -> None:
         srv = _sample_vps(["185.184.120.240", "185.184.120.250", "77.239.99.215"])
