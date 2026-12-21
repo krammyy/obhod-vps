@@ -51,6 +51,9 @@ class ObhodBridge:
         self._session_tx = 0
         self._last_net_raw: tuple[int, int] | None = None
         self._pending_deeplinks: list[dict] = []
+        self._host_fail_counts: dict[str, int] = {}
+        self._last_host_switch: dict[str, float] = {}
+        self._last_ip_sync: dict[str, float] = {}
         core.set_log_sink(self._on_log)
         core.emit_log(f"OBHOD v{core.APP_VERSION} запущен", "INFO")
 
@@ -235,14 +238,66 @@ class ObhodBridge:
                 if opts.get("log_level") == "diagnostic":
                     core.emit_log(f"TCP {host}:443 RTT={'—' if rtt is None else str(rtt) + ' мс'}", "NET")
 
+                # Multi-IP failover & automatic IP discovery for enabled OBHOD VPS servers
+                now_mono = time.monotonic()
+                all_servers_now = core.list_servers()
+                enabled_obhod = [s for s in all_servers_now if s.get("enabled") and core.is_obhod_vps(s)]
+                changed_any = False
+                for srv in enabled_obhod:
+                    sid = str(srv.get("id") or "")
+                    hosts = core.server_hosts(srv)
+                    if len(hosts) > 1:
+                        try:
+                            hrtt = failover.measure_server_latency(srv, timeout=1.5)
+                        except Exception:
+                            hrtt = None
+                        with self._lock:
+                            self._latencies[sid] = hrtt
+                        if hrtt is None:
+                            self._host_fail_counts[sid] = self._host_fail_counts.get(sid, 0) + 1
+                            if (
+                                self._host_fail_counts[sid] >= 2
+                                and now_mono - self._last_host_switch.get(sid, -1e9) >= 15.0
+                            ):
+                                old_host = str(srv.get("host") or "")
+                                new_host, new_rtt = core.switch_server_host(sid, exclude_host=old_host, timeout=1.8)
+                                if new_host and new_host != old_host:
+                                    self._host_fail_counts[sid] = 0
+                                    self._last_host_switch[sid] = now_mono
+                                    changed_any = True
+                                    with self._lock:
+                                        self._latencies[sid] = new_rtt
+                                        self._exit_dirty = True
+                                    core.emit_log(
+                                        f"Отвал IP {old_host} · переключение «{srv['name']}» → {new_host} ({new_rtt} мс)",
+                                        "WARN",
+                                    )
+                        else:
+                            self._host_fail_counts[sid] = 0
+                    sync_interval = 30.0 if self._last_ip_sync.get(sid, 0.0) > 0 else 5.0
+                    if now_mono - abs(self._last_ip_sync.get(sid, -1e9)) >= sync_interval:
+                        ok_sync, synced_hosts, added_ips, removed_ips = core.sync_server_ips(srv, timeout=3.0)
+                        # Positive timestamp = last success (wait 30s); negative = last failure (retry in 5s)
+                        self._last_ip_sync[sid] = now_mono if ok_sync else -now_mono
+                        if ok_sync and (added_ips or removed_ips):
+                            parts = []
+                            if added_ips:
+                                parts.append(f"+{', '.join(added_ips)}")
+                            if removed_ips:
+                                parts.append(f"-{', '.join(removed_ips)}")
+                            core.emit_log(
+                                f"Автообнаружение IP «{srv['name']}»: {'; '.join(parts)} (всего {len(synced_hosts)})",
+                                "OK",
+                            )
+                            changed_any = True
+
                 # Per-VPN failover checks when enabled VPNs have backups
                 self._failover.threshold = int(opts.get("failover_threshold", 3))
                 self._failover.auto_return = bool(opts.get("auto_return", True))
                 enabled_with_bak = [
-                    s for s in core.list_servers()
+                    s for s in all_servers_now
                     if s.get("enabled") and s.get("backup_id") and not core.native_protocol(s)
                 ]
-                changed_any = False
                 for srv in enabled_with_bak:
                     try:
                         srtt = failover.measure_server_latency(srv, timeout=1.5)
@@ -337,6 +392,7 @@ class ObhodBridge:
                 "name": s.get("name", ""),
                 "proto": core.vpn_protocol_label(s),
                 "host": s.get("host", ""),
+                "hosts": core.server_hosts(s),
                 "enabled": bool(s.get("enabled", False)),
                 "backup_id": str(s.get("backup_id") or ""),
                 "mode": s.get("vpn_mode") or "all",

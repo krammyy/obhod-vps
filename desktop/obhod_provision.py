@@ -169,8 +169,13 @@ class Provisioner:
         except ValueError:
             raise ProvisionError(f"На VM есть {REMOTE_DIR}/config.json, но это не JSON — разберитесь вручную")
         server: dict = {"host": self.host}
+        discovered_hosts: list[str] = [self.host]
         for inbound in cfg.get("inbounds") or []:
             kind = inbound.get("type")
+            listen = str(inbound.get("listen") or "").strip()
+            if kind == "hysteria2" and listen and _is_ip(listen) and listen not in ("0.0.0.0", "::", "127.0.0.1"):
+                if listen not in discovered_hosts:
+                    discovered_hosts.append(listen)
             if kind == "hysteria2" and "hy2" not in server:
                 users = inbound.get("users") or [{}]
                 tls = inbound.get("tls") or {}
@@ -193,6 +198,20 @@ class Provisioner:
         if "hy2" not in server and "ss" not in server:
             raise ProvisionError(f"В {REMOTE_DIR}/config.json нет Hysteria2/Shadowsocks — это не сервер OBHOD. "
                                  "Снимите галочку «подключить существующий», чтобы переустановить.")
+        rc_ip, out_ip, _ = self.run("ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1", check=False)
+        if rc_ip == 0:
+            for line in out_ip.splitlines():
+                ip_s = line.strip()
+                if ip_s and _is_ip(ip_s) and ip_s not in discovered_hosts:
+                    try:
+                        ip_obj = ipaddress.IPv4Address(ip_s)
+                        if ip_obj.is_global and not ip_obj.is_private and not ip_obj.is_loopback:
+                            discovered_hosts.append(ip_s)
+                    except ValueError:
+                        pass
+        if len(discovered_hosts) > 1:
+            server["hosts"] = discovered_hosts
+            self.log(f"Обнаружено {len(discovered_hosts)} IP на VM: {', '.join(discovered_hosts)}", "OK")
         return server
 
     def detect(self) -> str:

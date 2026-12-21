@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -25,13 +26,15 @@ from pathlib import Path
 from typing import TypeGuard
 
 APP_NAME = "OBHOD"
-APP_VERSION = "3.1.2"
+APP_VERSION = "3.1.3"
 DEVELOPER = "krammy"
 BUNDLED_SERVER_FILE = "server.json"
 TUN_NAME = "obh"
 TUN_ADDR = "198.18.0.1"
 TUN_IPV6_ADDR = "fdfe:dcba:9876::1/126"
 LINK_SCHEME = "obhod://add?d="
+SYNC_VIP = "198.18.0.254"
+SYNC_PORT = 19444
 
 VALID_MODES = ("vpn", "vpn_minus", "vpn_plus")
 _LEGACY_MODE_MAP = {"home": "vpn", "privacy": "vpn", "work": "vpn_minus"}
@@ -1578,6 +1581,148 @@ def _resolve_servers_ips(servers: list[dict]) -> dict[str, str]:
     return result
 
 
+def is_obhod_vps(server: dict | None) -> bool:
+    """True for native OBHOD VPS profiles (Hysteria2 / Shadowsocks)."""
+    if not isinstance(server, dict):
+        return False
+    if native_protocol(server) or is_auto_select(server) or "outbound" in server:
+        return False
+    return bool(server.get("hy2") or server.get("ss"))
+
+
+def server_hosts(server: dict) -> list[str]:
+    """Return deduplicated list of all hosts/IPs configured for a server."""
+    result: list[str] = []
+    primary = str(server.get("host") or "").strip()
+    if primary:
+        result.append(primary)
+    raw_hosts = server.get("hosts")
+    if isinstance(raw_hosts, list):
+        for item in raw_hosts:
+            h = str(item or "").strip()
+            if h and h not in result and (_is_ip(h) or _DOMAIN_RE.match(_idna(h.lower()))):
+                result.append(h)
+    return result
+
+
+def server_sync_token(server: dict) -> str:
+    """Derive the shared auth token for the VPS obhod-ipsync API from server credentials."""
+    ss = server.get("ss") or {}
+    hy2 = server.get("hy2") or {}
+    secret = str(ss.get("password") or hy2.get("password") or "")
+    return hashlib.sha256(f"obhod-sync:{secret}".encode("utf-8")).hexdigest()[:32]
+
+
+def merge_server_hosts(server_id: str, new_ips: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """Merge discovered IPs into server['hosts']. Returns (hosts, added, removed)."""
+    cleaned: list[str] = []
+    for raw in new_ips:
+        h = str(raw or "").strip()
+        if h and _is_ip(h) and h not in cleaned:
+            cleaned.append(h)
+    if not cleaned:
+        return [], [], []
+    data = load_servers()
+    target = next((s for s in data["servers"] if s.get("id") == server_id), None)
+    if target is None:
+        return cleaned, [], []
+    old_hosts = server_hosts(target)
+    old_set = set(old_hosts)
+    new_set = set(cleaned)
+    added = [ip for ip in cleaned if ip not in old_set]
+    removed = [ip for ip in old_hosts if ip not in new_set]
+    primary = str(target.get("host") or "").strip()
+    ordered = [primary] + [ip for ip in cleaned if ip != primary] if primary in new_set else list(cleaned)
+    if ordered != old_hosts or target.get("hosts") != ordered or target.get("host") != ordered[0]:
+        target["host"] = ordered[0]
+        target["hosts"] = ordered
+        save_servers(data)
+    return ordered, added, removed
+
+
+def sync_server_ips(server: dict, timeout: float = 3.5) -> tuple[bool, list[str], list[str], list[str]]:
+    """Query the VPS internal IP-sync API through the active tunnel and merge any new IPs."""
+    if not is_obhod_vps(server):
+        return False, [], [], []
+    token = server_sync_token(server)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(
+        f"http://{SYNC_VIP}:{SYNC_PORT}/api/ips",
+        headers={"X-Obhod-Token": token, "User-Agent": f"{APP_NAME}/{APP_VERSION}"},
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return False, [], [], []
+            payload = json.loads(resp.read(16384).decode("utf-8", "replace"))
+    except Exception:
+        return False, [], [], []
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        return False, [], [], []
+    raw_ips = payload.get("ips")
+    if not isinstance(raw_ips, list) or not raw_ips:
+        return False, [], [], []
+    hosts, added, removed = merge_server_hosts(str(server.get("id") or ""), raw_ips)
+    return True, hosts, added, removed
+
+
+def probe_server_hosts(server: dict, timeout: float = 1.8) -> list[tuple[str, int | None]]:
+    """Concurrently TCP-probe all hosts of an OBHOD VPS server; fastest reachable first."""
+    hosts = server_hosts(server)
+    if not hosts:
+        return []
+    import obhod_net as net
+    from concurrent.futures import ThreadPoolExecutor
+
+    ss = server.get("ss") or {}
+    hy2 = server.get("hy2") or {}
+    port = int(ss.get("port") or hy2.get("port") or 8388)
+    timeout_ms = max(250, int(round(timeout * 1000)))
+
+    def _probe(h: str) -> tuple[str, int | None]:
+        return h, net.tcp_ping(h, port, timeout_ms=timeout_ms, bypass_tun=True)
+
+    with ThreadPoolExecutor(max_workers=min(8, len(hosts))) as pool:
+        results = list(pool.map(_probe, hosts))
+    results.sort(key=lambda item: (item[1] is None, item[1] if item[1] is not None else 999999))
+    return results
+
+
+def switch_server_host(
+    server_id: str,
+    *,
+    exclude_host: str = "",
+    timeout: float = 1.8,
+) -> tuple[str | None, int | None]:
+    """Probe all IPs of server_id and switch server['host'] to the fastest live alternative."""
+    data = load_servers()
+    target = next((s for s in data["servers"] if s.get("id") == server_id), None)
+    if target is None or not is_obhod_vps(target):
+        return None, None
+    hosts = server_hosts(target)
+    if len(hosts) < 2:
+        return None, None
+    probed = probe_server_hosts(target, timeout=timeout)
+    chosen: tuple[str, int] | None = None
+    for h, rtt in probed:
+        if rtt is not None and h != exclude_host:
+            chosen = (h, rtt)
+            break
+    if chosen is None:
+        for h, rtt in probed:
+            if rtt is not None:
+                chosen = (h, rtt)
+                break
+    if chosen is None:
+        return None, None
+    new_host, new_rtt = chosen
+    ordered = [new_host] + [h for h in hosts if h != new_host]
+    target["host"] = new_host
+    target["hosts"] = ordered
+    save_servers(data)
+    return new_host, new_rtt
+
+
 def server_label(server: dict | None) -> str:
     if protocol := native_protocol(server):
         return f"{protocol} · настройки из файла"
@@ -1609,6 +1754,9 @@ def probe_server(server: dict, timeout: float = 5) -> tuple[bool, str]:
 def export_link(server: dict) -> str:
     """Compact obhod:// link (fits a small QR); the certificate is left out."""
     payload = {"v": 1, "n": server["name"], "h": server["host"]}
+    hosts = server_hosts(server)
+    if len(hosts) > 1:
+        payload["hl"] = hosts
     hy2 = server.get("hy2")
     if hy2:
         payload.update(hp=hy2["port"], hw=hy2["password"], ho=hy2.get("obfs", ""), hs=hy2.get("sni", "obhod.fast"))
@@ -1633,6 +1781,10 @@ def import_link(text: str) -> dict:
         raise ValueError("Неподдерживаемая версия ссылки")
     server = {"id": new_server_id(), "name": payload.get("n") or payload.get("h"), "host": payload.get("h"),
               "added": time.strftime("%Y-%m-%d")}
+    if isinstance(payload.get("hl"), list):
+        hosts = [str(x).strip() for x in payload["hl"] if str(x).strip()]
+        if len(hosts) > 1:
+            server["hosts"] = hosts
     if payload.get("hw"):
         server["hy2"] = {"port": int(payload.get("hp") or 2080), "password": payload["hw"],
                          "obfs": payload.get("ho") or "", "sni": payload.get("hs") or "obhod.fast", "cert": ""}
@@ -1683,28 +1835,33 @@ def build_outbounds(server: dict, transport: str) -> tuple[list[dict], str]:
         transport = "ss"
     if transport == "ss" and not ss:
         transport = "hy2"
-    if hy2 and transport in ("auto", "hy2"):
-        tls = {"enabled": True, "server_name": hy2.get("sni") or "obhod.fast", "alpn": ["h3"], "insecure": True}
-        if hy2.get("cert"):
-            tls["certificate"] = hy2["cert"]
-        item = {
-            "type": "hysteria2", "tag": "hy2", "server": server["host"], "server_port": int(hy2["port"]),
-            "password": hy2["password"], "up_mbps": 500, "down_mbps": 500, "tls": tls,
-        }
-        if hy2.get("obfs"):
-            item["obfs"] = {"type": "salamander", "password": hy2["obfs"]}
-        outbounds.append(item)
-    if ss and transport in ("auto", "ss"):
-        outbounds.append({
-            "type": "shadowsocks", "tag": "ss", "server": server["host"], "server_port": int(ss["port"]),
-            "method": ss.get("method") or "aes-256-gcm", "password": ss["password"],
-            "udp_over_tcp": {"enabled": True},
-        })
+    hosts = server_hosts(server) or [server["host"]]
+    for h_idx, host in enumerate(hosts):
+        suffix = "" if h_idx == 0 else f"-{h_idx}"
+        if hy2 and transport in ("auto", "hy2"):
+            tls = {"enabled": True, "server_name": hy2.get("sni") or "obhod.fast", "alpn": ["h3"], "insecure": True}
+            if hy2.get("cert"):
+                tls["certificate"] = hy2["cert"]
+            item = {
+                "type": "hysteria2", "tag": f"hy2{suffix}", "server": host, "server_port": int(hy2["port"]),
+                "password": hy2["password"], "up_mbps": 500, "down_mbps": 500, "tls": tls,
+            }
+            if hy2.get("obfs"):
+                item["obfs"] = {"type": "salamander", "password": hy2["obfs"]}
+            outbounds.append(item)
+        if ss and transport in ("auto", "ss"):
+            outbounds.append({
+                "type": "shadowsocks", "tag": f"ss{suffix}", "server": host, "server_port": int(ss["port"]),
+                "method": ss.get("method") or "aes-256-gcm", "password": ss["password"],
+                "udp_over_tcp": {"enabled": True},
+            })
     tags = [o["tag"] for o in outbounds]
     if len(tags) > 1:
         outbounds.append({
             "type": "urltest", "tag": "auto", "outbounds": tags,
-            "url": "https://1.1.1.1/cdn-cgi/trace", "interval": "3m", "tolerance": 80,
+            "url": "https://1.1.1.1/cdn-cgi/trace",
+            "interval": "30s" if len(hosts) > 1 else "3m",
+            "tolerance": 80,
             "idle_timeout": "5m", "interrupt_exist_connections": False,
         })
         final = "auto"
@@ -1811,6 +1968,11 @@ def build_config(mode: str = "vpn_minus", server: dict | None = None, target: st
     # Multi-server auto-switching inside sing-box (urltest / failover) when enabled.
     selection = options.get("server_selection", "manual")
     extra_direct_cidrs: list[str] = [host_cidr]
+    for extra_h in server_hosts(server):
+        if _is_ip(extra_h):
+            extra_c = f"{extra_h}/{128 if ipaddress.ip_address(extra_h).version == 6 else 32}"
+            if extra_c not in extra_direct_cidrs:
+                extra_direct_cidrs.append(extra_c)
     if selection in ("auto_fastest", "failover") and not android:
         all_sb = [s for s in list_servers() if not native_protocol(s)]
         if len(all_sb) > 1:
@@ -1876,6 +2038,8 @@ def build_config(mode: str = "vpn_minus", server: dict | None = None, target: st
         {"protocol": "dns", "action": "hijack-dns"},
         {"ip_cidr": extra_direct_cidrs, "outbound": "direct"},
     ]
+    if is_obhod_vps(server) and not android:
+        route_rules.append({"ip_cidr": [f"{SYNC_VIP}/32"], "outbound": final})
     dns_rules: list[dict] = []
     route_exclude = list(lists["route_exclude"])
 
@@ -2107,12 +2271,15 @@ def start_obhod() -> tuple[bool, str]:
         return False, f"Не запустился.\n{tail}"
 
     public_ip, ok_ip = "", False
+    expected_ips = set(h for h in server_hosts(server) if _is_ip(h))
+    if expected_ip:
+        expected_ips.add(expected_ip)
     for _ in range(3):
         ok_ip, public_ip = profile_tunnel_ip() if imported else tunnel_ip()
-        if ok_ip and (imported or public_ip == expected_ip):
+        if ok_ip and (imported or public_ip in expected_ips):
             break
         time.sleep(2)
-    if not ok_ip or (not imported and public_ip != expected_ip):
+    if not ok_ip or (not imported and public_ip not in expected_ips):
         stop_obhod()
         detail = public_ip or "нет ответа"
         emit_log(f"Проверка IP не пройдена · {detail}", "ERROR")
@@ -2479,6 +2646,14 @@ def build_multi_config(
                 direct_server_cidrs.append(cidr)
         except Exception:
             pass
+        for extra_h in server_hosts(effective):
+            if _is_ip(extra_h):
+                try:
+                    extra_c = f"{extra_h}/{128 if ipaddress.ip_address(extra_h).version == 6 else 32}"
+                    if extra_c not in direct_server_cidrs:
+                        direct_server_cidrs.append(extra_c)
+                except ValueError:
+                    pass
 
     outbounds.append({"type": "direct", "tag": "direct"})
 
@@ -2489,6 +2664,14 @@ def build_multi_config(
     ]
     if direct_server_cidrs:
         route_rules.append({"ip_cidr": direct_server_cidrs, "outbound": "direct"})
+    # Route internal OBHOD IP-discovery VIP through the active OBHOD VPS tunnel before ip_is_private.
+    if not android:
+        sync_tag = next(
+            (vpn_tags.get(str(v.get("id") or "")) for v in enabled_vpns if is_obhod_vps(v) and vpn_tags.get(str(v.get("id") or ""))),
+            None,
+        )
+        if sync_tag:
+            route_rules.append({"ip_cidr": [f"{SYNC_VIP}/32"], "outbound": sync_tag})
 
     dns_rules: list[dict] = []
     only_vpns = [v for v in enabled_vpns if (v.get("vpn_mode") or "all") == "only"]
@@ -2586,14 +2769,18 @@ def build_multi_config(
     for srv in all_servers:
         if native_protocol(srv):
             continue
-        raw_host = str(srv.get("host") or (srv.get("outbound") or {}).get("server") or "").strip()
-        if raw_host and _is_ip(raw_host):
-            try:
-                cidr = f"{raw_host}/{128 if ipaddress.ip_address(raw_host).version == 6 else 32}"
-                if cidr not in route_exclude:
-                    route_exclude.append(cidr)
-            except ValueError:
-                pass
+        raw_hosts = server_hosts(srv)
+        ob_server = str((srv.get("outbound") or {}).get("server") or "").strip()
+        if ob_server and ob_server not in raw_hosts:
+            raw_hosts.append(ob_server)
+        for raw_host in raw_hosts:
+            if raw_host and _is_ip(raw_host):
+                try:
+                    cidr = f"{raw_host}/{128 if ipaddress.ip_address(raw_host).version == 6 else 32}"
+                    if cidr not in route_exclude:
+                        route_exclude.append(cidr)
+                except ValueError:
+                    pass
 
     kill_switch = bool(options.get("kill_switch")) or any(
         v.get("kill_switch") and (v.get("kill_switch_scope") or "vpn_rules") == "all"
@@ -2625,13 +2812,14 @@ def build_multi_config(
             ],
             "rules": dns_rules,
             "final": dns_final,
+            "strategy": "ipv4_only",
             "independent_cache": True,
         },
         "inbounds": [tun],
         "outbounds": outbounds,
         "route": {
             "auto_detect_interface": True,
-            "default_domain_resolver": "dns-local",
+            "default_domain_resolver": "doh" if route_final != "direct" else "dns-local",
             "rules": route_rules,
             "final": route_final,
         },
@@ -2728,6 +2916,7 @@ def start_multi_obhod(active_overrides: dict[str, str] | None = None) -> tuple[b
         was_running = plat.find_running_pid() is not None
         if was_running:
             plat.stop_singbox()
+        plat.clear_leftovers()
         if not plat.launch_singbox(cfg):
             tail = plat.core_log_tail()
             plat.clear_leftovers()
