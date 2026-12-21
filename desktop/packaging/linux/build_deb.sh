@@ -13,7 +13,7 @@ mkdir -p "$PKG/DEBIAN" "$PKG/opt/obhod-vps/lib" "$PKG/opt/obhod-vps/ui" "$PKG/us
 
 install -m 644 obhod_app.py obhod_core.py obhod_linux.py obhod_gui.py obhod_webview.py \
     obhod_updater.py obhod_provision.py obhod_icons.py obhod_profiles.py obhod_shell.py \
-    obhod_awg.py obhod_openvpn.py obhod_net.py obhod_log.py obhod_failover.py \
+    obhod_awg.py obhod_openvpn.py obhod_net.py obhod_log.py obhod_failover.py obhod_ipc.py \
     obhod-theme.json obhod-icon.png obhod.ico \
     "$PKG/opt/obhod-vps/"
 install -m 644 ui/index.html ui/obhod-icon.png "$PKG/opt/obhod-vps/ui/"
