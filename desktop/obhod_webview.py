@@ -54,6 +54,23 @@ class ObhodBridge:
         self._host_fail_counts: dict[str, int] = {}
         self._last_host_switch: dict[str, float] = {}
         self._last_ip_sync: dict[str, float] = {}
+        self._last_all_ping: float = -1e9
+        self._last_active_ping: float = -1e9
+        self._ping_refresh_busy = False
+        self._update_lock = threading.Lock()
+        self._update_state: dict = {
+            "phase": "idle",
+            "progress": 0,
+            "downloaded": 0,
+            "total": 0,
+            "version": "",
+            "message": "",
+            "error": "",
+            "url": "",
+            "done": False,
+        }
+        self._last_update_info: dict | None = None
+        self._quit_for_update = None
         core.set_log_sink(self._on_log)
         core.emit_log(f"OBHOD v{core.APP_VERSION} запущен", "INFO")
 
@@ -122,6 +139,8 @@ class ObhodBridge:
         self._trigger_exit_ip_refresh(delay=0.2)
         threading.Thread(target=self._telemetry_loop, daemon=True).start()
         threading.Thread(target=self._auto_refresh_subscriptions, daemon=True).start()
+        if sys.platform != "win32":
+            threading.Thread(target=self._dom_sync_loop, daemon=True).start()
 
     def _process_pending_deeplinks(self) -> None:
         """Move queued obhod:// links into pending confirmation list (never auto-execute without user consent)."""
@@ -291,6 +310,18 @@ class ObhodBridge:
                             )
                             changed_any = True
 
+                # Periodic automatic ping refresh: all VPNs every 5 min, active VPNs every 30 s
+                if not self._ping_refresh_busy:
+                    if now_mono - self._last_all_ping >= 300.0:
+                        self._last_all_ping = now_mono
+                        self._last_active_ping = now_mono
+                        self._start_bg_ping(list(all_servers_now))
+                    elif now_mono - self._last_active_ping >= 30.0:
+                        active_list = [s for s in all_servers_now if s.get("enabled")]
+                        if active_list:
+                            self._last_active_ping = now_mono
+                            self._start_bg_ping(active_list)
+
                 # Per-VPN failover checks when enabled VPNs have backups
                 self._failover.threshold = int(opts.get("failover_threshold", 3))
                 self._failover.auto_return = bool(opts.get("auto_return", True))
@@ -354,16 +385,81 @@ class ObhodBridge:
             logs = list(self._logs) if seq != last_log_seq else None
             latencies = dict(self._latencies)
             pending_dl = list(self._pending_deeplinks)
+        enabled_map = {}
+        if sys.platform != "win32":
+            try:
+                import obhod_ipc as ipc
+                legacy_map = ipc.legacy_state_map()
+                for s in core.list_servers():
+                    sid = str(s.get("id") or "")
+                    if not sid:
+                        continue
+                    live = ipc.live_enabled_for_server(s, legacy_map)
+                    enabled_map[sid] = live if live is not None else bool(s.get("enabled", False))
+            except Exception:
+                enabled_map = {}
         res = {
             "telemetry": self._telemetry_snapshot(),
             "overrides": self._failover.overrides(),
             "latencies": latencies,
+            "enabled_map": enabled_map,
             "log_seq": seq,
             "pending_deeplinks": pending_dl,
         }
+        prev_em = getattr(self, "_last_enabled_map", None)
+        if enabled_map != prev_em:
+            self._last_enabled_map = dict(enabled_map)
         if logs is not None:
             res["logs"] = logs
         return res
+
+    def _live_enabled_map(self) -> dict[str, bool]:
+        out: dict[str, bool] = {}
+        if sys.platform == "win32":
+            return out
+        try:
+            import obhod_ipc as ipc
+            legacy_map = ipc.legacy_state_map()
+            for s in core.list_servers():
+                sid = str(s.get("id") or "")
+                if not sid:
+                    continue
+                live = ipc.live_enabled_for_server(s, legacy_map)
+                out[sid] = live if live is not None else bool(s.get("enabled", False))
+        except Exception:
+            pass
+        return out
+
+    def _dom_sync_loop(self) -> None:
+        """Push live systemd VPN states directly to the UI whenever they change."""
+        last_pushed: dict[str, bool] | None = None
+        while self._window is not None:
+            time.sleep(1.0)
+            try:
+                cur = self._live_enabled_map()
+                if not cur:
+                    continue
+                if cur != last_pushed:
+                    import json as _json
+                    payload = _json.dumps(cur)
+                    dom = self._window.evaluate_js(
+                        "(function(m){"
+                        "const ok = typeof window.applyLiveEnabledMap === 'function';"
+                        "if (ok) window.applyLiveEnabledMap(m);"
+                        "const off = document.querySelector('[data-vpn-id=\"s6e516874\"] [data-role=\"status\"]');"
+                        "const sw = document.querySelector('[data-toggle=\"s6e516874\"]');"
+                        "const hdr = document.getElementById('headerSummary');"
+                        "return {ok: ok, href: String(location.href), "
+                        "office_badge: off ? off.textContent.trim() : null, "
+                        "office_on: sw ? sw.dataset.on : null, "
+                        "header: hdr ? hdr.textContent.trim() : null};"
+                        "})(" + payload + ")"
+                    )
+                    if isinstance(dom, dict) and dom.get("ok"):
+                        last_pushed = dict(cur)
+                        print(f"OBHOD DOM synced: {dom}", flush=True)
+            except Exception as exc:
+                print(f"OBHOD _dom_sync_loop err: {exc}", flush=True)
 
     def get_state(self) -> dict:
         opts = core.get_options()
@@ -371,8 +467,23 @@ class ObhodBridge:
         log_dir = str(obhod_log.resolve_log_dir(opts.get("log_dir", ""), P.app_dir())) if P else ""
         with self._lock:
             latencies_snap = dict(self._latencies)
+        legacy_map = None
+        if sys.platform != "win32":
+            try:
+                import obhod_ipc as ipc
+                legacy_map = ipc.legacy_state_map()
+            except Exception:
+                legacy_map = None
         vpns = []
         for s in core.list_servers():
+            enabled = bool(s.get("enabled", False))
+            if legacy_map is not None:
+                try:
+                    live = ipc.live_enabled_for_server(s, legacy_map)
+                    if live is not None:
+                        enabled = live
+                except Exception:
+                    pass
             raw_cfg = s.get("raw_config") or ""
             if not raw_cfg and core.native_protocol(s):
                 try:
@@ -393,14 +504,15 @@ class ObhodBridge:
                 "proto": core.vpn_protocol_label(s),
                 "host": s.get("host", ""),
                 "hosts": core.server_hosts(s),
-                "enabled": bool(s.get("enabled", False)),
+                "enabled": enabled,
                 "backup_id": str(s.get("backup_id") or ""),
                 "mode": s.get("vpn_mode") or "all",
                 "rules": list(s.get("vpn_rules") or []),
                 "raw_config": raw_cfg,
                 "rtt": latencies_snap.get(s.get("id", "")),
                 "kill_switch": bool(s.get("kill_switch", False)),
-                "kill_switch_scope": s.get("kill_switch_scope") or "vpn_rules",
+                "kill_switch_scope": core._normalize_ks_scope(s.get("kill_switch_scope")),
+                "kill_switch_rules": list(s.get("kill_switch_rules") or []),
                 "kill_switch_strict_when_off": bool(s.get("kill_switch_strict_when_off", False)),
                 "sub_url": str((s.get("profile_options") or {}).get("subscription_url") or s.get("auto_select_group") or ""),
                 "group": str((s.get("profile_options") or {}).get("group") or ""),
@@ -468,6 +580,21 @@ class ObhodBridge:
     def toggle_vpn(self, vpn_id: str, enabled: bool) -> dict:
         with self._tunnel_lock:
             try:
+                # If headless obhod-daemon is active on Linux, route toggles through it
+                # so GUI, widget, and systemd units stay perfectly synchronized.
+                if sys.platform != "win32":
+                    try:
+                        import obhod_ipc as ipc
+                        if ipc.socket_path().exists():
+                            resp = ipc.send_request("profile.toggle", {"id": vpn_id, "enabled": bool(enabled)}, timeout=25.0)
+                            if not resp.get("ok"):
+                                return {"ok": False, "error": resp.get("error") or "Ошибка IPC", "enabled": not bool(enabled)}
+                            any_on = any(s.get("enabled") for s in core.list_servers())
+                            self._sync_session_state(any_on)
+                            self._trigger_exit_ip_refresh(delay=0.4)
+                            return {"ok": True, "message": "OK", "enabled": bool(enabled), "overrides": self._failover.overrides()}
+                    except Exception:
+                        pass
                 core.update_vpn(vpn_id, enabled=bool(enabled))
                 ok, msg = core.start_multi_obhod(active_overrides=self._failover.overrides())
                 net.reset_tunnel_probe()
@@ -529,10 +656,14 @@ class ObhodBridge:
             rules_raw = str(payload.get("rules") or "")
             rules_list = [r.strip() for r in rules_raw.splitlines() if r.strip()] if mode != "all" else []
             ks_enabled = bool(payload.get("kill_switch", False))
-            ks_scope = "all" if payload.get("kill_switch_scope") == "all" else "vpn_rules"
+            ks_scope = core._normalize_ks_scope(payload.get("kill_switch_scope"))
+            ks_rules_raw = str(payload.get("kill_switch_rules") or "")
+            ks_rules_list = [r.strip() for r in ks_rules_raw.splitlines() if r.strip()] if ks_scope == "only" else []
             ks_strict = bool(payload.get("kill_switch_strict_when_off", False))
             if rules_list:
                 core.parse_vpn_rules(rules_list)
+            if ks_rules_list:
+                core.parse_vpn_rules(ks_rules_list)
 
             if vpn_id:
                 srv = next((s for s in core.list_servers() if s.get("id") == vpn_id), None)
@@ -549,6 +680,7 @@ class ObhodBridge:
                     raw_config=raw_cfg,
                     kill_switch=ks_enabled,
                     kill_switch_scope=ks_scope,
+                    kill_switch_rules=ks_rules_list,
                     kill_switch_strict_when_off=ks_strict,
                 )
                 if srv.get("enabled") or (ks_enabled and ks_strict) or prev_strict:
@@ -610,6 +742,7 @@ class ObhodBridge:
                             default_rules=rules_list,
                             default_ks=ks_enabled,
                             default_ks_scope=ks_scope,
+                            default_ks_rules=ks_rules_list,
                             default_ks_strict=ks_strict,
                             enable_auto_if_none=True,
                         )
@@ -642,6 +775,7 @@ class ObhodBridge:
                     enabled=enable_this,
                     kill_switch=ks_enabled,
                     kill_switch_scope=ks_scope,
+                    kill_switch_rules=ks_rules_list,
                     kill_switch_strict_when_off=ks_strict,
                 )
             if should_auto_start:
@@ -744,6 +878,24 @@ class ObhodBridge:
             return {"ok": True, "options": validated, "log_dir": log_dir}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+
+    def _start_bg_ping(self, servers: list[dict]) -> None:
+        if not servers or self._ping_refresh_busy:
+            return
+        self._ping_refresh_busy = True
+
+        def _run() -> None:
+            try:
+                res = failover.measure_all_servers(servers)
+                if res:
+                    with self._lock:
+                        self._latencies.update(res)
+            except Exception:
+                pass
+            finally:
+                self._ping_refresh_busy = False
+
+        threading.Thread(target=_run, daemon=True).start()
 
     def ping_all(self) -> dict:
         res = failover.measure_all_servers(core.list_servers())
@@ -858,7 +1010,114 @@ class ObhodBridge:
                 return {"ok": False, "error": str(exc)}
 
     def check_updates(self) -> dict:
-        return updater.check_for_update()
+        res = updater.check_for_update()
+        with self._update_lock:
+            self._last_update_info = dict(res)
+        return res
+
+    def _set_update_state(self, **kwargs) -> None:
+        with self._update_lock:
+            self._update_state.update(kwargs)
+
+    def get_update_progress(self) -> dict:
+        with self._update_lock:
+            return dict(self._update_state)
+
+    def start_update_install(self, info: dict | None = None) -> dict:
+        with self._update_lock:
+            if self._update_state.get("phase") in ("downloading", "verifying", "installing", "restarting"):
+                return {"ok": True, "already_running": True}
+            target = dict(info) if isinstance(info, dict) and info.get("asset_url") else dict(self._last_update_info or {})
+        asset_url = str(target.get("asset_url") or "")
+        version = str(target.get("latest") or "").strip()
+        asset_name = str(target.get("asset_name") or "").strip()
+        sha256 = str(target.get("sha256") or "").strip()
+        release_url = str(target.get("url") or "")
+        try:
+            expected_size = int(target.get("asset_size") or 0)
+        except (TypeError, ValueError):
+            expected_size = 0
+        if not asset_url.startswith("https://"):
+            return {"ok": False, "error": "Нет прямой ссылки на установщик в релизе"}
+        if not target.get("auto_install", False):
+            return {"ok": False, "error": target.get("manual_reason") or "Автоустановка недоступна на этой платформе", "url": release_url}
+
+        self._set_update_state(
+            phase="downloading",
+            progress=0,
+            downloaded=0,
+            total=expected_size,
+            version=version,
+            message=f"Загрузка v{version}…",
+            error="",
+            url=release_url,
+            done=False,
+        )
+
+        def _worker() -> None:
+            import tempfile
+            try:
+                dest_dir = Path(tempfile.gettempdir()) / "obhod-updates"
+
+                def _on_progress(downloaded: int, total: int) -> None:
+                    pct = int(round((downloaded * 100.0) / total)) if total > 0 else 0
+                    pct = max(0, min(100, pct))
+                    dl_mb = downloaded / (1024 * 1024)
+                    if total > 0:
+                        tot_mb = total / (1024 * 1024)
+                        msg = f"Загрузка v{version} · {dl_mb:.1f} / {tot_mb:.1f} МБ"
+                    else:
+                        msg = f"Загрузка v{version} · {dl_mb:.1f} МБ"
+                    self._set_update_state(
+                        phase="downloading",
+                        progress=pct,
+                        downloaded=downloaded,
+                        total=total,
+                        message=msg,
+                    )
+
+                installer = updater.download_update(
+                    asset_url,
+                    dest_dir,
+                    filename=asset_name,
+                    expected_sha256=sha256,
+                    expected_size=expected_size,
+                    on_progress=_on_progress,
+                )
+                self._set_update_state(
+                    phase="verifying",
+                    progress=100,
+                    message="Проверка установщика…",
+                )
+                core.emit_log(f"Обновление v{version} загружено: {installer.name}", "OK")
+                self._set_update_state(
+                    phase="installing",
+                    progress=100,
+                    message=f"Установка v{version}…",
+                )
+                ok, msg = updater.install_and_restart(installer)
+                if not ok:
+                    self._set_update_state(phase="error", error=msg, message=msg, done=True)
+                    core.emit_log(f"Ошибка обновления: {msg}", "ERROR")
+                    return
+                self._set_update_state(
+                    phase="restarting",
+                    progress=100,
+                    message=f"Перезапуск на v{version}…",
+                    done=True,
+                )
+                core.emit_log(f"Перезапуск для установки v{version}", "OK")
+                time.sleep(0.9)
+                quit_fn = self._quit_for_update
+                if callable(quit_fn):
+                    quit_fn()
+            except Exception as exc:
+                err_msg = str(exc) or "Не удалось загрузить обновление"
+                self._set_update_state(phase="error", error=err_msg, message=err_msg, done=True)
+                core.emit_log(f"Ошибка обновления: {err_msg}", "ERROR")
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"ok": True}
 
     def open_url(self, url: str) -> dict:
         if str(url).startswith("https://"):
@@ -1051,10 +1310,18 @@ def _attach_qt_tray(window, icon_path: Path, on_quit):
     except ImportError:
         return None
     app = QApplication.instance()
-    if app is None or not QSystemTrayIcon.isSystemTrayAvailable():
+    if app is None:
         return None
+    existing = getattr(app, "_obhod_tray", None)
+    if existing is not None:
+        existing.show()
+        return existing
     app.setQuitOnLastWindowClosed(False)
-    tray = QSystemTrayIcon(QIcon(str(icon_path)), app)
+    icon = QIcon(str(icon_path))
+    if icon.isNull():
+        fallback = Path(__file__).resolve().parent / "obhod-icon.png"
+        icon = QIcon(str(fallback))
+    tray = QSystemTrayIcon(icon, app)
     tray.setToolTip("OBHOD")
     menu = QMenu()
     act_open = QAction("Открыть OBHOD", menu)
@@ -1071,6 +1338,7 @@ def _attach_qt_tray(window, icon_path: Path, on_quit):
         else None
     )
     tray.show()
+    app.aboutToQuit.connect(tray.hide)
     # Keep references alive on app
     app._obhod_tray = tray
     app._obhod_tray_menu = menu
@@ -1197,6 +1465,11 @@ def run_webview() -> None:
             pass
 
     ui_dir = _ui_dir()
+    if sys.platform != "win32":
+        # Clear QtWebEngine HTTP cache on launch so UI updates are never served stale.
+        qt_cache = Path.home() / ".cache" / "obhod_app.py" / "QtWebEngine"
+        if qt_cache.is_dir():
+            shutil.rmtree(qt_cache, ignore_errors=True)
     logo_dst = ui_dir / "obhod-icon.png"
     logo_src = core.resource_dir() / "obhod-icon.png"
     if not logo_dst.is_file() and logo_src.is_file():
@@ -1217,6 +1490,7 @@ def run_webview() -> None:
     # pass empty title on Windows and install a transparent caption icon + matching DWM color.
     win_title = "" if sys.platform == "win32" else core.APP_NAME
     win_w, win_h, win_x, win_y = _centered_geometry(640, 820)
+    start_hidden = "--minimized" in sys.argv
     window = webview.create_window(
         win_title,
         url=str((ui_dir / "index.html").resolve()),
@@ -1227,15 +1501,29 @@ def run_webview() -> None:
         y=win_y,
         min_size=(580, 620),
         resizable=True,
+        hidden=start_hidden,
         background_color=_THEME_BG.get(init_theme, "#000000"),
     )
 
     def do_quit() -> None:
+        if quitting["v"]:
+            return
         quitting["v"] = True
+        try:
+            bridge._stop_evt.set()
+        except Exception:
+            pass
+        if sys.platform == "win32":
+            try:
+                core.stop_obhod()
+            except Exception:
+                pass
         try:
             window.destroy()
         except Exception:
             pass
+
+    bridge._quit_for_update = do_quit
 
     def on_closing():
         if quitting["v"] or tray_holder["tray"] is None:
@@ -1252,12 +1540,32 @@ def run_webview() -> None:
             threading.Timer(0.35, _apply_win_caption_theme, args=(window, init_theme), kwargs={"hide_icon": True}).start()
             tray_holder["tray"] = _start_pystray(window, icon_for_tray, do_quit)
         else:
-            # Qt6 tray must be created on the Qt GUI thread if available
+            # pywebview invokes on_started from a worker thread; QTimer.singleShot
+            # from a non-Qt thread is silently dropped. Dispatch via queued Signal
+            # on the QApplication main thread so the StatusNotifierItem always appears.
             try:
-                from PySide6.QtCore import QTimer
-                QTimer.singleShot(150, lambda: tray_holder.__setitem__(
-                    "tray", _attach_qt_tray(window, icon_for_tray, do_quit)
-                ))
+                from PySide6.QtCore import QObject, Qt, Signal
+                from PySide6.QtWidgets import QApplication
+
+                app = QApplication.instance()
+                if app is not None:
+                    class _TrayBridge(QObject):
+                        create_sig = Signal()
+
+                    invoker = _TrayBridge()
+                    invoker.moveToThread(app.thread())
+
+                    def _create_on_main() -> None:
+                        tray = _attach_qt_tray(window, icon_for_tray, do_quit)
+                        tray_holder["tray"] = tray
+                        if tray is not None:
+                            core.emit_log("Иконка OBHOD добавлена в трей", "OK")
+
+                    invoker.create_sig.connect(_create_on_main, Qt.ConnectionType.QueuedConnection)
+                    app._obhod_tray_invoker = invoker
+                    invoker.create_sig.emit()
+                else:
+                    tray_holder["tray"] = _start_pystray(window, icon_for_tray, do_quit)
             except ImportError:
                 tray_holder["tray"] = _start_pystray(window, icon_for_tray, do_quit)
 

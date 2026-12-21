@@ -491,10 +491,59 @@
       border-radius: 3px;
       padding: 10px 12px;
       display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .update-card-top {
+      display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
+      width: 100%;
+    }
+    .update-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .update-progress-wrap {
+      display: none;
+      flex-direction: column;
+      gap: 5px;
+      width: 100%;
+    }
+    .update-progress-wrap.visible {
+      display: flex;
+    }
+    .update-progress-track {
+      width: 100%;
+      height: 5px;
+      background: var(--o-border);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .update-progress-bar {
+      height: 100%;
+      width: 0%;
+      background: var(--o-fg);
+      border-radius: 999px;
+      transition: width 0.18s ease;
+    }
+    .update-progress-bar.indeterminate {
+      width: 40%;
+      animation: update-slide 1.1s ease-in-out infinite;
+    }
+    @keyframes update-slide {
+      0% { transform: translateX(-110%); }
+      100% { transform: translateX(260%); }
+    }
+    .update-progress-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--o-muted);
     }
 
     /* Modal */
@@ -880,11 +929,25 @@
               <div id="swAutoUpdate" class="o-switch" data-on="true"></div>
             </div>
             <div class="update-card">
-              <div>
-                <span id="updateCurVer" class="o-mono" style="font-weight: 700;">v3.0.2</span>
-                <span id="updateStatus" class="o-muted" style="margin-left: 8px; font-size: 12px;">Актуальная версия</span>
+              <div class="update-card-top">
+                <div>
+                  <span id="updateCurVer" class="o-mono" style="font-weight: 700;">v3.1.3-beta-2</span>
+                  <span id="updateStatus" class="o-muted" style="margin-left: 8px; font-size: 12px;">Актуальная версия</span>
+                </div>
+                <div class="update-actions">
+                  <button id="btnUpdateReleasePage" class="o-btn o-btn-sm" style="display: none;">Релиз</button>
+                  <button id="btnCheckUpdate" class="o-btn o-btn-sm" onclick="checkUpdates()">Проверить обновления</button>
+                </div>
               </div>
-              <button id="btnCheckUpdate" class="o-btn o-btn-sm" onclick="checkUpdates()">Проверить обновления</button>
+              <div id="updateProgressWrap" class="update-progress-wrap">
+                <div class="update-progress-track">
+                  <div id="updateProgressBar" class="update-progress-bar"></div>
+                </div>
+                <div class="update-progress-meta">
+                  <span id="updateProgressLabel">Подготовка…</span>
+                  <span id="updateProgressPct" class="o-mono">0%</span>
+                </div>
+              </div>
             </div>
 
             <!-- About App (GitHub) -->
@@ -1026,9 +1089,26 @@
             <div style="background: var(--o-surface-2); border: 1px solid var(--o-border); border-radius: 3px; padding: 10px 12px; display: flex; flex-direction: column; gap: 10px;">
               <div style="display: flex; flex-direction: column; gap: 6px;">
                 <div class="o-muted" style="font-size: 11px;">Что блокировать при сбое:</div>
-                <div class="grid-2">
+                <div class="grid-3">
                   <button type="button" class="ed-ks-scope o-btn" data-ks-scope="all">Весь трафик</button>
                   <button type="button" class="ed-ks-scope o-btn" data-ks-scope="vpn_rules">Трафик VPN</button>
+                  <button type="button" class="ed-ks-scope o-btn" data-ks-scope="only">Только указанное</button>
+                </div>
+              </div>
+              <div id="edKsRulesWrap" class="hidden" style="display: flex; flex-direction: column; gap: 8px; padding-top: 6px;">
+                <div style="display: flex; flex-direction: column; gap: 4px;">
+                  <div class="o-muted" style="font-size: 11px;">Сайты / IP / подсети для блокировки</div>
+                  <textarea id="edKsRules" rows="3" class="o-input o-mono" style="resize: vertical; font-size: 11px; line-height: 1.5; background: var(--o-surface);" placeholder="discord.com&#10;example.org&#10;10.20.0.0/16"></textarea>
+                </div>
+                <div id="edKsAppsWrap" style="display: flex; flex-direction: column; gap: 4px;">
+                  <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+                    <span class="o-muted" style="font-size: 11px;">Приложения для блокировки</span>
+                    <span id="edKsAppsCount" class="o-muted o-mono" style="font-size: 10px;">0 выбрано</span>
+                  </div>
+                  <div id="edKsAppsList" style="min-height: 36px; border: 1px solid var(--o-border); border-radius: 3px; background: var(--o-surface); padding: 6px 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px;"></div>
+                  <div>
+                    <button type="button" class="o-btn" style="padding: 5px 10px; font-size: 11px;" onclick="openAppPicker('ks')">Выбрать приложения для Kill Switch</button>
+                  </div>
                 </div>
               </div>
               <div class="setting-row setting-row-sep" style="padding-top: 8px;">
@@ -1160,6 +1240,7 @@
   let editingId = null;
   let editorMode = "all";
   let editorApps = [];
+  let editorKsApps = [];
   let editorKsEnabled = false;
   let editorKsScope = "vpn_rules";
   let editorKsStrict = false;
@@ -2067,10 +2148,109 @@
     renderLogs(true);
   };
 
+  let updatePollTimer = null;
+
+  function setUpdateProgressVisible(show, label = "", pct = null, indeterminate = false) {
+    const wrap = document.getElementById("updateProgressWrap");
+    const bar = document.getElementById("updateProgressBar");
+    const lbl = document.getElementById("updateProgressLabel");
+    const pctEl = document.getElementById("updateProgressPct");
+    if (!wrap || !bar) return;
+    wrap.classList.toggle("visible", Boolean(show));
+    if (!show) return;
+    if (lbl) lbl.textContent = label || "";
+    if (indeterminate) {
+      bar.classList.add("indeterminate");
+      if (pctEl) pctEl.textContent = "";
+    } else {
+      bar.classList.remove("indeterminate");
+      const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+      bar.style.width = `${clamped}%`;
+      if (pctEl) pctEl.textContent = `${clamped}%`;
+    }
+  }
+
+  function stopUpdatePolling() {
+    if (updatePollTimer) {
+      clearInterval(updatePollTimer);
+      updatePollTimer = null;
+    }
+  }
+
+  window.installUpdate = async (info) => {
+    if (!api()) return;
+    const btn = document.getElementById("btnCheckUpdate");
+    const st = document.getElementById("updateStatus");
+    const relBtn = document.getElementById("btnUpdateReleasePage");
+    btn.disabled = true;
+    btn.textContent = "Загрузка…";
+    st.textContent = `Подготовка v${info.latest}…`;
+    setUpdateProgressVisible(true, `Подготовка v${info.latest}…`, 0, true);
+
+    const startRes = await api().start_update_install(info);
+    if (!startRes || !startRes.ok) {
+      btn.disabled = false;
+      btn.textContent = `Повторить v${info.latest}`;
+      st.textContent = (startRes && startRes.error) || "Не удалось начать обновление";
+      setUpdateProgressVisible(false);
+      if (info.url && relBtn) {
+        relBtn.style.display = "";
+        relBtn.onclick = () => api().open_url(info.url);
+      }
+      return;
+    }
+
+    stopUpdatePolling();
+    updatePollTimer = setInterval(async () => {
+      try {
+        const p = await api().get_update_progress();
+        if (!p) return;
+        if (p.phase === "downloading") {
+          const pct = Number(p.progress) || 0;
+          const indet = !(Number(p.total) > 0);
+          st.textContent = p.message || `Загрузка v${p.version}…`;
+          btn.textContent = indet ? "Загрузка…" : `${pct}%`;
+          setUpdateProgressVisible(true, p.message || `Загрузка v${p.version}…`, pct, indet);
+        } else if (p.phase === "verifying") {
+          st.textContent = p.message || "Проверка установщика…";
+          btn.textContent = "Проверка…";
+          setUpdateProgressVisible(true, p.message || "Проверка установщика…", 100, true);
+        } else if (p.phase === "installing") {
+          st.textContent = p.message || "Установка…";
+          btn.textContent = "Установка…";
+          setUpdateProgressVisible(true, p.message || "Установка…", 100, true);
+        } else if (p.phase === "restarting") {
+          stopUpdatePolling();
+          st.textContent = p.message || `Перезапуск на v${p.version}…`;
+          btn.textContent = "Перезапуск…";
+          setUpdateProgressVisible(true, p.message || `Перезапуск на v${p.version}…`, 100, false);
+        } else if (p.phase === "error") {
+          stopUpdatePolling();
+          btn.disabled = false;
+          btn.className = "o-btn-inv o-btn-sm";
+          btn.textContent = `Повторить v${info.latest}`;
+          btn.onclick = () => window.installUpdate(info);
+          st.textContent = p.error || "Ошибка обновления";
+          setUpdateProgressVisible(false);
+          if (info.url && relBtn) {
+            relBtn.style.display = "";
+            relBtn.onclick = () => api().open_url(info.url);
+          }
+        }
+      } catch (_err) {
+        stopUpdatePolling();
+      }
+    }, 150);
+  };
+
   window.checkUpdates = async () => {
     if (!api()) return;
     const btn = document.getElementById("btnCheckUpdate");
     const st = document.getElementById("updateStatus");
+    const relBtn = document.getElementById("btnUpdateReleasePage");
+    stopUpdatePolling();
+    setUpdateProgressVisible(false);
+    if (relBtn) relBtn.style.display = "none";
     btn.disabled = true;
     btn.textContent = "Проверка…";
     st.textContent = "Запрос GitHub Releases…";
@@ -2078,15 +2258,34 @@
     btn.disabled = false;
     if (res.error) {
       st.textContent = res.error;
+      btn.className = "o-btn o-btn-sm";
       btn.textContent = "Проверить обновления";
+      btn.onclick = () => window.checkUpdates();
     } else if (res.available) {
-      st.textContent = `Доступна v${res.latest}`;
-      btn.textContent = `Скачать v${res.latest}`;
-      btn.className = "o-btn-inv o-btn-sm";
-      btn.onclick = () => api().open_url(res.url);
+      st.textContent = res.is_beta
+        ? `Доступен релиз v${res.latest} (переход с беты)`
+        : `Доступна v${res.latest}`;
+      if (res.auto_install && res.asset_url) {
+        btn.textContent = `Обновить до v${res.latest}`;
+        btn.className = "o-btn-inv o-btn-sm";
+        btn.onclick = () => window.installUpdate(res);
+        if (relBtn && res.url) {
+          relBtn.style.display = "";
+          relBtn.onclick = () => api().open_url(res.url);
+        }
+      } else {
+        if (res.manual_reason) {
+          st.textContent += ` · ${res.manual_reason}`;
+        }
+        btn.textContent = `Открыть v${res.latest}`;
+        btn.className = "o-btn-inv o-btn-sm";
+        btn.onclick = () => api().open_url(res.url);
+      }
     } else {
       st.textContent = "Установлена последняя версия";
+      btn.className = "o-btn o-btn-sm";
       btn.textContent = "Проверить обновления";
+      btn.onclick = () => window.checkUpdates();
     }
   };
 
@@ -2134,6 +2333,28 @@
     });
   }
 
+  function renderEditorKsApps() {
+    const box = document.getElementById("edKsAppsList");
+    const cnt = document.getElementById("edKsAppsCount");
+    if (!box || !cnt) return;
+    cnt.textContent = `${editorKsApps.length} выбрано`;
+    if (!editorKsApps.length) {
+      box.innerHTML = `<span class="o-muted" style="font-size: 11px;">Приложения не выбраны — нажми кнопку ниже</span>`;
+      return;
+    }
+    box.innerHTML = "";
+    editorKsApps.forEach(app => {
+      const chip = document.createElement("span");
+      chip.className = "app-chip";
+      chip.innerHTML = `<span>${escapeHtml(app)}</span><button type="button">✕</button>`;
+      chip.querySelector("button").addEventListener("click", () => {
+        editorKsApps = editorKsApps.filter(a => a !== app);
+        renderEditorKsApps();
+      });
+      box.appendChild(chip);
+    });
+  }
+
   function _isNativeProtoSelected() {
     const p = String(document.getElementById("edProto").value || "").toLowerCase();
     return p === "wireguard" || p === "amneziawg" || p === "openvpn";
@@ -2162,11 +2383,20 @@
     document.querySelectorAll(".ed-ks-scope").forEach(b => {
       b.className = "ed-ks-scope " + (b.dataset.ksScope === editorKsScope ? "o-btn-inv" : "o-btn");
     });
+    const isOnlyKs = editorKsScope === "only";
+    const isNative = _isNativeProtoSelected();
+    const ksRulesWrap = document.getElementById("edKsRulesWrap");
+    const ksAppsWrap = document.getElementById("edKsAppsWrap");
+    if (ksRulesWrap) ksRulesWrap.classList.toggle("hidden", !isOnlyKs);
+    if (ksAppsWrap) ksAppsWrap.classList.toggle("hidden", !isOnlyKs || isNative);
     document.getElementById("edKsStrict").dataset.on = String(editorKsStrict);
     const when = editorKsStrict ? "При обрыве или выключении" : "При обрыве";
-    const what = editorKsScope === "all"
-      ? "блокируется весь интернет (кроме LAN)."
-      : "блокируется только трафик этого VPN (остальные VPN работают штатно).";
+    let what = "блокируется только трафик этого VPN (остальные VPN работают штатно).";
+    if (editorKsScope === "all") {
+      what = "блокируется весь интернет (кроме LAN).";
+    } else if (editorKsScope === "only") {
+      what = "блокируются только выбранные выше программы и сайты (остальной интернет работает штатно).";
+    }
     document.getElementById("edKsSummary").textContent = `${when} ${what}`;
   }
 
@@ -2195,6 +2425,7 @@
     document.getElementById("edVpsWrap").classList.toggle("hidden", !isVps);
     document.getElementById("btnSaveEditor").textContent = isVps ? "Развернуть VPS" : "Сохранить";
     syncEditorModes();
+    syncEditorKillSwitch();
   }
 
   document.getElementById("edProto").addEventListener("change", syncProtoFields);
@@ -2217,13 +2448,19 @@
     document.getElementById("edVpsPass").value = "";
     editorMode = v ? (v.mode || "all") : "all";
     editorKsEnabled = !!(v && v.kill_switch);
-    editorKsScope = (v && v.kill_switch_scope === "all") ? "all" : "vpn_rules";
+    editorKsScope = (v && (v.kill_switch_scope === "all" || v.kill_switch_scope === "only")) ? v.kill_switch_scope : "vpn_rules";
     editorKsStrict = !!(v && v.kill_switch_strict_when_off);
     const allRules = v ? (v.rules || []) : [];
     const domCidrs = allRules.filter(r => !_looksLikeApp(r));
     editorApps = allRules.filter(r => _looksLikeApp(r));
     document.getElementById("edRules").value = domCidrs.join("\n");
+    const ksAllRules = v ? (v.kill_switch_rules || []) : [];
+    const ksDomCidrs = ksAllRules.filter(r => !_looksLikeApp(r));
+    editorKsApps = ksAllRules.filter(r => _looksLikeApp(r));
+    const ksRulesEl = document.getElementById("edKsRules");
+    if (ksRulesEl) ksRulesEl.value = ksDomCidrs.join("\n");
     renderEditorApps();
+    renderEditorKsApps();
     syncEditorModes();
     syncEditorKillSwitch();
     syncProtoFields();
@@ -2235,6 +2472,7 @@
   let apCatalog = [];
   let apSelected = new Set();
   let apTab = "apps";
+  let apTarget = "vpn";
 
   function syncApTabs() {
     document.querySelectorAll(".ap-tab").forEach(b => {
@@ -2315,8 +2553,9 @@
     if (e.key === "Enter") { e.preventDefault(); addCustomProcess(); }
   });
 
-  window.openAppPicker = async () => {
-    apSelected = new Set(editorApps);
+  window.openAppPicker = async (target = "vpn") => {
+    apTarget = target === "ks" ? "ks" : "vpn";
+    apSelected = new Set(apTarget === "ks" ? editorKsApps : editorApps);
     apTab = "apps";
     document.getElementById("apSearch").value = "";
     document.getElementById("apCustomInput").value = "";
@@ -2336,8 +2575,13 @@
   window.closeAppPicker = () => document.getElementById("appPickerModal").classList.add("hidden");
 
   window.confirmAppPicker = () => {
-    editorApps = [...apSelected];
-    renderEditorApps();
+    if (apTarget === "ks") {
+      editorKsApps = [...apSelected];
+      renderEditorKsApps();
+    } else {
+      editorApps = [...apSelected];
+      renderEditorApps();
+    }
     closeAppPicker();
   };
 
@@ -2381,6 +2625,9 @@
     if (isVps) btn.textContent = "Развёртывание…";
     const textRules = document.getElementById("edRules").value.split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
     const mergedRules = editorMode === "all" ? [] : [...textRules, ...editorApps];
+    const ksRulesEl = document.getElementById("edKsRules");
+    const ksTextRules = ksRulesEl ? ksRulesEl.value.split(/[\n,;]+/).map(s => s.trim()).filter(Boolean) : [];
+    const mergedKsRules = editorKsScope === "only" ? [...ksTextRules, ...editorKsApps] : [];
     const payload = {
       id: editingId,
       name: document.getElementById("edName").value.trim(),
@@ -2394,6 +2641,7 @@
       rules: mergedRules.join("\n"),
       kill_switch: editorKsEnabled,
       kill_switch_scope: editorKsScope,
+      kill_switch_rules: mergedKsRules.join("\n"),
       kill_switch_strict_when_off: editorKsStrict,
     };
     const res = await api().save_vpn(payload);
@@ -2406,6 +2654,27 @@
   };
 
   // Boot & resilient periodic telemetry poll
+  window.applyLiveEnabledMap = function(enabledMap) {
+    if (!enabledMap || !state || !Array.isArray(state.vpns)) return false;
+    let changed = false;
+    state.vpns.forEach(v => {
+      if (Object.prototype.hasOwnProperty.call(enabledMap, v.id)) {
+        const liveOn = Boolean(enabledMap[v.id]);
+        if (busyVpns.has(v.id)) return;
+        if (v.enabled !== liveOn) {
+          v.enabled = liveOn;
+          changed = true;
+        }
+      }
+    });
+    if (changed) {
+      renderVpnList();
+      renderHeader();
+      renderTelemetry();
+    }
+    return changed;
+  };
+
   async function runLiveTick() {
     if (tickInFlight || !api()) return;
     tickInFlight = true;
@@ -2418,6 +2687,9 @@
         const prevOv = JSON.stringify(state.overrides || {});
         if (tick.overrides) state.overrides = tick.overrides;
         let vpnChanged = prevOv !== JSON.stringify(state.overrides || {});
+        if (tick.enabled_map) {
+          if (window.applyLiveEnabledMap(tick.enabled_map)) vpnChanged = false;
+        }
         if (tick.latencies) {
           state.vpns.forEach(v => {
             if (Object.prototype.hasOwnProperty.call(tick.latencies, v.id) && v.rtt !== tick.latencies[v.id]) {

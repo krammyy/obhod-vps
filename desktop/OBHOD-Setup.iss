@@ -1,6 +1,9 @@
 #ifndef Version
   #error Pass /DVersion=<OBHOD version>
 #endif
+#ifndef FileVersion
+  #define FileVersion Version
+#endif
 [Setup]
 AppId={{67E88053-EC4B-45C1-B0A6-ED098EB25455}
 AppName=OBHOD
@@ -25,7 +28,7 @@ SolidCompression=yes
 AppMutex=Local\OBHOD-VPS-GUI
 CloseApplications=no
 RestartApplications=no
-VersionInfoVersion={#Version}.0
+VersionInfoVersion={#FileVersion}.0
 VersionInfoProductName=OBHOD
 VersionInfoProductTextVersion={#Version}
 

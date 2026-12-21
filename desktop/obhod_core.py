@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import TypeGuard
 
 APP_NAME = "OBHOD"
-APP_VERSION = "3.1.3"
+APP_VERSION = "3.1.4"
 DEVELOPER = "krammy"
 BUNDLED_SERVER_FILE = "server.json"
 TUN_NAME = "obh"
@@ -1150,7 +1150,8 @@ def save_custom_group(
             "vpn_mode": str(prev_auto.get("vpn_mode") or "all") if prev_auto else "all",
             "vpn_rules": list(prev_auto.get("vpn_rules") or []) if prev_auto else [],
             "kill_switch": bool(prev_auto.get("kill_switch", False)) if prev_auto else False,
-            "kill_switch_scope": str(prev_auto.get("kill_switch_scope") or "vpn_rules") if prev_auto else "vpn_rules",
+            "kill_switch_scope": _normalize_ks_scope(prev_auto.get("kill_switch_scope") if prev_auto else "vpn_rules"),
+            "kill_switch_rules": list(prev_auto.get("kill_switch_rules") or []) if prev_auto else [],
             "kill_switch_strict_when_off": bool(prev_auto.get("kill_switch_strict_when_off", False)) if prev_auto else False,
             "profile_options": {"subscription_url": gid, "group": clean_name},
         }
@@ -1201,12 +1202,20 @@ def delete_custom_group(group_id: str, *, delete_members: bool = False) -> None:
     save_servers(data)
 
 
+KILL_SWITCH_SCOPES = ("all", "vpn_rules", "only")
+
+
+def _normalize_ks_scope(value: str | None) -> str:
+    s = str(value or "").strip().lower()
+    return s if s in KILL_SWITCH_SCOPES else "vpn_rules"
+
+
 def _carry_vpn_user_fields(dst: dict, prev: dict | None) -> None:
     if not prev:
         return
     for k in (
         "id", "enabled", "backup_id", "vpn_mode", "vpn_rules",
-        "kill_switch", "kill_switch_scope", "kill_switch_strict_when_off",
+        "kill_switch", "kill_switch_scope", "kill_switch_rules", "kill_switch_strict_when_off",
     ):
         if k in prev:
             dst[k] = prev[k]
@@ -1219,6 +1228,7 @@ def refresh_subscription(
     default_rules: list[str] | None = None,
     default_ks: bool = False,
     default_ks_scope: str = "vpn_rules",
+    default_ks_rules: list[str] | None = None,
     default_ks_strict: bool = False,
     enable_auto_if_none: bool = False,
 ) -> tuple[int, dict]:
@@ -1276,7 +1286,8 @@ def refresh_subscription(
             "vpn_mode": eff_default_mode,
             "vpn_rules": list(eff_default_rules),
             "kill_switch": bool(default_ks),
-            "kill_switch_scope": "all" if default_ks_scope == "all" else "vpn_rules",
+            "kill_switch_scope": _normalize_ks_scope(default_ks_scope),
+            "kill_switch_rules": list(default_ks_rules or []),
             "kill_switch_strict_when_off": bool(default_ks_strict),
         }
         _carry_vpn_user_fields(auto_rec, prev_auto)
@@ -1314,7 +1325,8 @@ def refresh_subscription(
             srv["vpn_mode"] = eff_default_mode
             srv["vpn_rules"] = list(eff_default_rules)
             srv["kill_switch"] = bool(default_ks)
-            srv["kill_switch_scope"] = "all" if default_ks_scope == "all" else "vpn_rules"
+            srv["kill_switch_scope"] = _normalize_ks_scope(default_ks_scope)
+            srv["kill_switch_rules"] = list(default_ks_rules or [])
             srv["kill_switch_strict_when_off"] = bool(default_ks_strict)
             if enable_auto_if_none and len(fetched) == 1 and idx == 0 and not any_enabled_before:
                 srv["enabled"] = True
@@ -2482,6 +2494,7 @@ def update_vpn(
     raw_config: str | None = None,
     kill_switch: bool | None = None,
     kill_switch_scope: str | None = None,
+    kill_switch_rules: list[str] | None = None,
     kill_switch_strict_when_off: bool | None = None,
 ) -> dict:
     """Update multi-VPN fields on a stored server record."""
@@ -2508,7 +2521,11 @@ def update_vpn(
     if kill_switch is not None:
         target["kill_switch"] = bool(kill_switch)
     if kill_switch_scope is not None:
-        target["kill_switch_scope"] = "all" if kill_switch_scope == "all" else "vpn_rules"
+        target["kill_switch_scope"] = _normalize_ks_scope(kill_switch_scope)
+    if kill_switch_rules is not None:
+        cleaned_ks = [str(r).strip() for r in kill_switch_rules if str(r).strip()]
+        parse_vpn_rules(cleaned_ks)  # validate before saving
+        target["kill_switch_rules"] = cleaned_ks
     if kill_switch_strict_when_off is not None:
         target["kill_switch_strict_when_off"] = bool(kill_switch_strict_when_off)
     save_servers(data)
@@ -2696,9 +2713,19 @@ def build_multi_config(
             route_rules.append({"domain_suffix": parsed["domains"], "outbound": tag})
             dns_rules.append({"domain_suffix": parsed["domains"], "server": "doh"})
 
-    # Priority 1b: Per-VPN Kill Switch (strict when off) for disabled ONLY VPNs
+    # Priority 1b: Per-VPN Kill Switch (strict when off) for disabled ONLY or custom-scope VPNs
     for v in strict_locked_vpns:
-        if (v.get("kill_switch_scope") or "vpn_rules") == "vpn_rules" and (v.get("vpn_mode") or "all") == "only":
+        ks_scope = _normalize_ks_scope(v.get("kill_switch_scope"))
+        if ks_scope == "only":
+            parsed = parse_vpn_rules(v.get("kill_switch_rules") or [])
+            if parsed["cidrs"]:
+                route_rules.append({"ip_cidr": parsed["cidrs"], "action": "reject"})
+                route_exclude = _subtract_cidrs(route_exclude, parsed["cidrs"])
+            if not android and parsed["apps"]:
+                route_rules.append({"process_name": parsed["apps"], "action": "reject"})
+            if parsed["domains"]:
+                route_rules.append({"domain_suffix": parsed["domains"], "action": "reject"})
+        elif ks_scope == "vpn_rules" and (v.get("vpn_mode") or "all") == "only":
             parsed = parse_vpn_rules(v.get("vpn_rules") or [])
             if parsed["cidrs"]:
                 route_rules.append({"ip_cidr": parsed["cidrs"], "action": "reject"})
@@ -2853,7 +2880,7 @@ def _resolve_cross_engine_auto(
         return "empty", None
     if native_protocol(chosen):
         merged = dict(chosen)
-        for k in ("vpn_mode", "vpn_rules", "kill_switch", "kill_switch_scope"):
+        for k in ("vpn_mode", "vpn_rules", "kill_switch", "kill_switch_scope", "kill_switch_rules"):
             if k in auto_srv:
                 merged[k] = auto_srv[k]
         return "native", merged
