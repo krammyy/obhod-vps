@@ -331,7 +331,7 @@ PersistentKeepalive = 25
         # 1. Linux AWG runtime config must NOT live in shared /tmp
         p = awg._linux_conf_path()
         self.assertNotIn("/tmp", str(p))
-        self.assertTrue(str(p).endswith("awg-runtime/vnicwg.conf"))
+        self.assertTrue(p.as_posix().endswith("awg-runtime/vnicwg.conf"))
 
         # 2. Linux Kill Switch rejects nftables injection payloads in vpn_server_ip
         captured = {}
@@ -340,7 +340,7 @@ PersistentKeepalive = 25
             mock.patch.object(obhod_linux, "disable_kill_switch"),
             mock.patch.object(obhod_linux.shutil, "which", return_value="/usr/sbin/nft"),
             mock.patch.object(obhod_linux.Path, "is_file", return_value=True),
-            mock.patch.object(obhod_linux.os, "geteuid", return_value=0),
+            mock.patch.object(obhod_linux.os, "geteuid", return_value=0, create=True),
             mock.patch.object(obhod_linux.subprocess, "run", side_effect=lambda cmd, input, **kw: (captured.setdefault("ruleset", input), fake_res)[1]),
         ):
             obhod_linux.enable_kill_switch("1.2.3.4 accept; flush ruleset")

@@ -272,6 +272,7 @@ class StealthAndLeaksTests(unittest.TestCase):
 
         with mock.patch("subprocess.run", side_effect=fake_run), \
              mock.patch("shutil.which", return_value="/usr/sbin/nft"), \
+             mock.patch.object(linux.os, "geteuid", return_value=0, create=True), \
              mock.patch.object(Path, "is_file", return_value=True):
             linux.enable_kill_switch(["203.0.113.10", "2001:db8::1"])
 

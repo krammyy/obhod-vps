@@ -2,6 +2,8 @@
 """Tests for OBHOD in-app updater and beta versioning rules."""
 from __future__ import annotations
 
+import os
+
 import hashlib
 import io
 import json
@@ -137,7 +139,7 @@ class UpdaterTests(unittest.TestCase):
     def test_clean_pyinstaller_env_strips_bootstrap_vars(self) -> None:
         fake_mei = "/tmp/_MEI99999"
         env = {
-            "PATH": f"{fake_mei}:/usr/bin",
+            "PATH": f"{fake_mei}{os.pathsep}/usr/bin",
             "_MEIPASS2": fake_mei,
             "_PYI_ARCHIVE_FILE": "/opt/OBHOD.exe",
             "_PYI_APPLICATION_HOME_DIR": fake_mei,
