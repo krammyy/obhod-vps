@@ -36,9 +36,10 @@ jobs:
         working-directory: desktop
         run: |
           New-Item -ItemType Directory -Force -Path vendor | Out-Null
-          Invoke-WebRequest -Uri "https://github.com/SagerNet/sing-box/releases/download/v1.13.14/sing-box-1.13.14-windows-amd64.zip" -OutFile vendor/sb.zip
-          Expand-Archive -Path vendor/sb.zip -DestinationPath vendor/sb -Force
-          Copy-Item (Get-ChildItem vendor/sb -Recurse -Filter sing-box.exe | Select-Object -First 1).FullName vendor/sing-box.exe
+          Invoke-WebRequest -Uri "https://github.com/krammyy/obhod-vps/releases/download/deps-windows/sing-box.exe" -OutFile vendor/sing-box.exe
+          $expected = (Select-String -Path obhod_win.py -Pattern '^SINGBOX_SHA256\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value.ToUpper()
+          $actual = (Get-FileHash vendor/sing-box.exe -Algorithm SHA256).Hash.ToUpper()
+          if ($actual -ne $expected) { throw "sing-box.exe SHA256 mismatch: expected $expected, got $actual" }
           Invoke-WebRequest -Uri "https://github.com/amnezia-vpn/amneziawg-windows-client/releases/download/3.1.0/amneziawg-amd64-3.1.0.msi" -OutFile vendor/amneziawg-amd64-3.1.0.msi
       - name: Build OBHOD.exe (PyInstaller)
         working-directory: desktop
