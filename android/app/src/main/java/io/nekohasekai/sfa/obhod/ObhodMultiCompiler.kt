@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.Build
 import android.util.AtomicFile
 import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.sfa.database.Profile
@@ -20,6 +21,11 @@ import org.json.JSONObject
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLPeerUnverifiedException
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 
 /**
  * Compiles all enabled ObhodVpn items into a single validated sing-box JSON config
@@ -29,6 +35,8 @@ import java.net.Socket
 object ObhodMultiCompiler {
     private const val MANAGED_FILE_NAME = "obhod-v3-active.json"
     private const val MANAGED_PROFILE_NAME = "OBHOD v3 Active"
+    private const val NEUTRAL_USER_AGENT =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
     private val ipv4CidrRegex = Regex("""^\d{1,3}(\.\d{1,3}){3}(/\d{1,2})?$""")
 
@@ -136,6 +144,14 @@ object ObhodMultiCompiler {
             }
 
         val dnsServerIp = settings.dnsServer.trim().ifBlank { "1.1.1.1" }
+        val dnsRules = JSONArray().apply {
+            for (vpn in onlyVpns) {
+                appendDnsRules(this, vpn.rules, vpn.appPackages, serverTag = "doh")
+            }
+            for (vpn in exceptVpns) {
+                appendDnsRules(this, vpn.rules, vpn.appPackages, serverTag = "dns-local")
+            }
+        }
         val dns = JSONObject().apply {
             put(
                 "servers",
@@ -158,7 +174,10 @@ object ObhodMultiCompiler {
                     )
                 },
             )
-            put("final", if (enabledVpns.isNotEmpty()) "doh" else "dns-local")
+            if (dnsRules.length() > 0) {
+                put("rules", dnsRules)
+            }
+            put("final", if (finalTag != "direct") "doh" else "dns-local")
             put("strategy", "ipv4_only")
             put("independent_cache", true)
         }
@@ -181,18 +200,32 @@ object ObhodMultiCompiler {
         val anyStrictAllKs =
             (enabledVpns + strictLockedVpns).any { it.killSwitch && it.killSwitchScope == VpnKillSwitchScope.ALL }
 
+        val onlyPackages = onlyVpns
+            .flatMap { it.appPackages }
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        val excludedPackages = exceptVpns
+            .flatMap { it.appPackages }
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it !in onlyPackages }
+            .distinct()
+
         val inbounds = JSONArray().apply {
             put(
                 JSONObject().apply {
                     put("type", "tun")
                     put("tag", "tun-in")
-                    put("address", JSONArray(listOf("198.18.0.1/30")))
+                    put("address", JSONArray(listOf("198.18.0.1/30", "fdfe:dcba:9876::1/126")))
                     put("mtu", settings.mtu.coerceIn(1200, 1500))
                     put("auto_route", true)
                     put("strict_route", anyStrictAllKs)
                     put("stack", "system")
                     if (defaultPrivateExcludes.isNotEmpty()) {
                         put("route_exclude_address", JSONArray(defaultPrivateExcludes))
+                    }
+                    if (excludedPackages.isNotEmpty()) {
+                        put("exclude_package", JSONArray(excludedPackages))
                     }
                 },
             )
@@ -255,6 +288,16 @@ object ObhodMultiCompiler {
                 }
             }
 
+            // 4b. Block IPv6 leaks when default route is a VPN (ALL or EXCEPT)
+            if (finalTag != "direct") {
+                put(
+                    JSONObject().apply {
+                        put("ip_version", 6)
+                        put("action", "reject")
+                    },
+                )
+            }
+
             // 5. Fallback reject when a strict-locked VPN blocks all non-LAN traffic
             if (rejectAllDefault && finalTag == "direct") {
                 put(
@@ -280,13 +323,47 @@ object ObhodMultiCompiler {
                 "route",
                 JSONObject().apply {
                     put("auto_detect_interface", true)
-                    put("default_domain_resolver", "dns-local")
+                    put("default_domain_resolver", if (finalTag != "direct") "doh" else "dns-local")
                     put("rules", routeRules)
                     put("final", finalTag)
                 },
             )
         }
         return root.toString(2)
+    }
+
+    private fun appendDnsRules(
+        target: JSONArray,
+        entries: List<String>,
+        appPackages: List<String>,
+        serverTag: String,
+    ) {
+        val domains = mutableListOf<String>()
+        for (raw in entries) {
+            val item = raw.trim().lowercase()
+            if (item.isEmpty()) continue
+            if (!ipv4CidrRegex.matches(item) && !item.contains(':')) {
+                domains.add(item.removePrefix("*."))
+            }
+        }
+        val distinctDomains = domains.distinct()
+        if (distinctDomains.isNotEmpty()) {
+            target.put(
+                JSONObject().apply {
+                    put("domain_suffix", JSONArray(distinctDomains))
+                    put("server", serverTag)
+                },
+            )
+        }
+        val pkgs = appPackages.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (pkgs.isNotEmpty()) {
+            target.put(
+                JSONObject().apply {
+                    put("package_name", JSONArray(pkgs))
+                    put("server", serverTag)
+                },
+            )
+        }
     }
 
     private fun appendRules(
@@ -403,8 +480,8 @@ object ObhodMultiCompiler {
     private var probeEndpointIdx = 0
 
     private val probeEndpoints = listOf(
-        Triple("1.1.1.1", 80, "cp.cloudflare.com"),
-        Triple("1.0.0.1", 80, "cp.cloudflare.com"),
+        Triple("1.1.1.1", 443, "cp.cloudflare.com"),
+        Triple("1.0.0.1", 443, "cp.cloudflare.com"),
     )
 
     fun resetTunnelProbe() {
@@ -470,28 +547,53 @@ object ObhodMultiCompiler {
                 val idx = (probeEndpointIdx + offset) % probeEndpoints.size
                 val (ip, port, hostHeader) = probeEndpoints[idx]
                 val ms = runCatching {
-                    val sock = Socket()
-                    sock.tcpNoDelay = true
-                    sock.soTimeout = timeoutMs
-                    sock.connect(InetSocketAddress(ip, port), timeoutMs)
-                    // Warmup request absorbs TCP + VLESS Reality TLS handshake
-                    val warm = sendKeepAliveHead(sock, hostHeader)
-                    if (warm == null || sock.isClosed) {
-                        runCatching { sock.close() }
-                        return@runCatching null
-                    }
-                    // Timed steady-state 1-RTT request over the open tunnel
-                    val steady = sendKeepAliveHead(sock, hostHeader)
-                    if (steady != null && !sock.isClosed) {
-                        synchronized(probeLock) {
-                            runCatching { probeSocket?.close() }
-                            probeSocket = sock
-                            probeEndpointIdx = idx
+                    var rawSock: Socket? = null
+                    var sslSock: SSLSocket? = null
+                    var kept = false
+                    try {
+                        rawSock = Socket().apply {
+                            tcpNoDelay = true
+                            soTimeout = timeoutMs
+                            connect(InetSocketAddress(ip, port), timeoutMs)
                         }
-                        steady
-                    } else {
-                        runCatching { sock.close() }
-                        warm
+                        val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                        val sock = sslFactory.createSocket(rawSock, hostHeader, port, true) as SSLSocket
+                        sslSock = sock
+                        sock.tcpNoDelay = true
+                        sock.soTimeout = timeoutMs
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                            val sslParams = sock.sslParameters
+                            sslParams.serverNames = listOf(SNIHostName(hostHeader))
+                            sslParams.endpointIdentificationAlgorithm = "HTTPS"
+                            sock.sslParameters = sslParams
+                        }
+                        sock.startHandshake()
+                        if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(hostHeader, sock.session)) {
+                            throw SSLPeerUnverifiedException("Hostname verification failed for $hostHeader")
+                        }
+                        // Warmup request absorbs TCP + TLS + VLESS Reality handshake
+                        val warm = sendKeepAliveHead(sock, hostHeader)
+                        if (warm == null || sock.isClosed) {
+                            return@runCatching null
+                        }
+                        // Timed steady-state 1-RTT request over the open tunnel
+                        val steady = sendKeepAliveHead(sock, hostHeader)
+                        if (steady != null && !sock.isClosed) {
+                            synchronized(probeLock) {
+                                runCatching { probeSocket?.close() }
+                                probeSocket = sock
+                                probeEndpointIdx = idx
+                                kept = true
+                            }
+                            steady
+                        } else {
+                            warm
+                        }
+                    } finally {
+                        if (!kept) {
+                            runCatching { sslSock?.close() }
+                            runCatching { rawSock?.close() }
+                        }
                     }
                 }.getOrNull()
                 if (ms != null) return@withContext ms
@@ -541,14 +643,14 @@ object ObhodMultiCompiler {
 
     suspend fun probeExitIp(timeoutMs: Int = 2500): Pair<String?, String?> =
         withContext(Dispatchers.IO) {
-            val urls = listOf("http://1.1.1.1/cdn-cgi/trace", "https://1.1.1.1/cdn-cgi/trace")
+            val urls = listOf("https://1.1.1.1/cdn-cgi/trace", "https://1.0.0.1/cdn-cgi/trace")
             for (u in urls) {
                 val res = runCatching {
                     val conn = (java.net.URL(u).openConnection() as java.net.HttpURLConnection).apply {
                         connectTimeout = timeoutMs
                         readTimeout = timeoutMs
                         requestMethod = "GET"
-                        setRequestProperty("User-Agent", "OBHOD/3.1")
+                        setRequestProperty("User-Agent", NEUTRAL_USER_AGENT)
                     }
                     try {
                         val body = conn.inputStream.bufferedReader().use { it.readText() }

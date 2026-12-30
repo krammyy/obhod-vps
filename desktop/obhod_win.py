@@ -41,11 +41,19 @@ _REG_SZ = winreg.REG_SZ if winreg else 1
 PRIVACY_POLICY_SPECS = (
     (r"SOFTWARE\Policies\Google\Chrome", "DefaultGeolocationSetting", _REG_DWORD, 2),
     (r"SOFTWARE\Policies\Google\Chrome", "WebRtcIPHandling", _REG_SZ, "disable_non_proxied_udp"),
+    (r"SOFTWARE\Policies\Google\Chrome", "DnsOverHttpsMode", _REG_SZ, "off"),
     (r"SOFTWARE\Policies\Microsoft\Edge", "DefaultGeolocationSetting", _REG_DWORD, 2),
     (r"SOFTWARE\Policies\Microsoft\Edge", "WebRtcIPHandlingUrl", _REG_SZ,
      '[{"handling":"disable_non_proxied_udp","url":"*"}]'),
+    (r"SOFTWARE\Policies\Microsoft\Edge", "DnsOverHttpsMode", _REG_SZ, "off"),
+    (r"SOFTWARE\Policies\BraveSoftware\Brave", "DefaultGeolocationSetting", _REG_DWORD, 2),
+    (r"SOFTWARE\Policies\BraveSoftware\Brave", "WebRtcIPHandling", _REG_SZ, "disable_non_proxied_udp"),
+    (r"SOFTWARE\Policies\BraveSoftware\Brave", "DnsOverHttpsMode", _REG_SZ, "off"),
     (r"SOFTWARE\Policies\YandexBrowser", "DefaultGeolocationSetting", _REG_SZ, "2"),
     (r"SOFTWARE\Policies\YandexBrowser", "WebRtcIPHandling", _REG_SZ, "disable_non_proxied_udp"),
+    (r"SOFTWARE\Policies\YandexBrowser", "DnsOverHttpsMode", _REG_SZ, "off"),
+    (r"SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS", "Enabled", _REG_DWORD, 0),
+    (r"SOFTWARE\Policies\Mozilla\Firefox\Permissions\Location", "BlockNewRequests", _REG_DWORD, 1),
 )
 
 
@@ -324,7 +332,7 @@ def find_pids_by_name(exe_name: str) -> list[int]:
 def clear_leftovers() -> None:
     if not tun_up():
         return
-    for name in (core.TUN_NAME, "obhod-tun"):
+    for name in (core.TUN_NAME, "obh", "obhod-tun"):
         run_hidden([system_exe("netsh.exe"), "interface", "set", "interface", f"name={name}", "admin=disabled"],
                    timeout=5)
         run_hidden([system_exe("netsh.exe"), "interface", "delete", "interface", f"name={name}"], timeout=5)
@@ -538,7 +546,7 @@ def legacy_config_present() -> bool:
     has_doh = any(item.get("tag") == "doh" for item in servers)
     resolver = (old.get("route") or {}).get("default_domain_resolver")
     tun = next((i for i in (old.get("inbounds") or []) if i.get("type") == "tun"), {})
-    return (not has_doh or resolver != "doh" or not str(tun.get("interface_name") or "").startswith("obh")
+    return (not has_doh or resolver != "doh" or not str(tun.get("interface_name") or "").startswith(("vnic", "obh"))
             or tun.get("stack") == "system" or core.TUN_ADDR not in json.dumps(tun))
 
 
@@ -637,6 +645,8 @@ def set_autostart(enabled: bool) -> None:
 # ─── kill switch ──────────────────────────────────────────────
 
 _KS_RULE = "OBHOD-KillSwitch"
+_KS_RULE_V6 = "OBHOD-KillSwitch-v6"
+_KS_V6_RULES_ACTIVE: list[str] = []
 _KS_EXEMPT_NETS = (
     "0.0.0.0/8",
     "10.0.0.0/8",
@@ -651,14 +661,28 @@ _KS_EXEMPT_NETS = (
 )
 
 
-def compute_kill_switch_ranges(server_ip: str | None = None) -> list[str]:
-    """Return IPv4 CIDRs covering all public internet except LAN/loopback/TUN and server_ip."""
+def _normalize_ks_ips(server_ip: str | list[str] | None) -> list[str]:
+    if not server_ip:
+        return []
+    if isinstance(server_ip, str):
+        val = server_ip.strip()
+        return [val] if val else []
+    result: list[str] = []
+    for item in server_ip:
+        val = str(item or "").strip()
+        if val and val not in result:
+            result.append(val)
+    return result
+
+
+def compute_kill_switch_ranges(server_ip: str | list[str] | None = None) -> list[str]:
+    """Return IPv4 CIDRs covering all public internet except LAN/loopback/TUN and server_ip(s)."""
     import ipaddress
 
     exempt = [ipaddress.IPv4Network(cidr) for cidr in _KS_EXEMPT_NETS]
-    if server_ip:
+    for raw in _normalize_ks_ips(server_ip):
         try:
-            addr = ipaddress.ip_address(server_ip)
+            addr = ipaddress.ip_address(raw)
             if isinstance(addr, ipaddress.IPv4Address):
                 exempt.append(ipaddress.IPv4Network(f"{addr}/32"))
         except ValueError:
@@ -676,6 +700,50 @@ def compute_kill_switch_ranges(server_ip: str | None = None) -> list[str]:
     return [str(n) for n in ipaddress.collapse_addresses(remaining)]
 
 
+def compute_kill_switch_ranges_v6(server_ip: str | list[str] | None = None) -> list[str]:
+    """Return IPv6 CIDRs covering public unicast (2000::/3) minus any IPv6 VPN server IPs."""
+    import ipaddress
+
+    exempt: list[ipaddress.IPv6Network] = []
+    for raw in _normalize_ks_ips(server_ip):
+        try:
+            addr = ipaddress.ip_address(raw)
+            if isinstance(addr, ipaddress.IPv6Address):
+                exempt.append(ipaddress.IPv6Network(f"{addr}/128"))
+        except ValueError:
+            pass
+    remaining = [ipaddress.IPv6Network("2000::/3")]
+    for ex in exempt:
+        next_rem = []
+        for net in remaining:
+            if net.overlaps(ex):
+                if ex.subnet_of(net):
+                    next_rem.extend(net.address_exclude(ex))
+            else:
+                next_rem.append(net)
+        remaining = next_rem
+    return [str(n) for n in ipaddress.collapse_addresses(remaining)]
+
+
+def _chunk_cidrs(cidrs: list[str], *, max_items: int = 120, max_chars: int = 3500) -> list[list[str]]:
+    """Split CIDR list into chunks that stay well below the Windows netsh.exe command-line limit."""
+    chunks: list[list[str]] = []
+    cur: list[str] = []
+    cur_len = 0
+    for cidr in cidrs:
+        added_len = len(cidr) + (1 if cur else 0)
+        if cur and (len(cur) >= max_items or cur_len + added_len > max_chars):
+            chunks.append(cur)
+            cur = [cidr]
+            cur_len = len(cidr)
+        else:
+            cur.append(cidr)
+            cur_len += added_len
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
 def _physical_ipv4_addrs() -> list[str]:
     import socket
 
@@ -686,6 +754,36 @@ def _physical_ipv4_addrs() -> list[str]:
             if ip.startswith(("127.", "169.254.", "198.18.")) or ip in addrs:
                 continue
             addrs.append(ip)
+    except OSError:
+        pass
+    return addrs
+
+
+def _physical_ipv6_addrs() -> list[str]:
+    import ipaddress
+    import socket
+
+    addrs: list[str] = []
+    tun_v6_net = ipaddress.IPv6Network("fdfe:dcba:9876::/48")
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET6):
+            raw = str(info[4][0]).split("%", 1)[0]
+            try:
+                addr = ipaddress.IPv6Address(raw)
+            except ValueError:
+                continue
+            if (
+                addr.is_loopback
+                or addr.is_link_local
+                or addr.is_private
+                or addr.is_multicast
+                or addr.is_unspecified
+                or addr in tun_v6_net
+            ):
+                continue
+            s = str(addr)
+            if s not in addrs:
+                addrs.append(s)
     except OSError:
         pass
     return addrs
@@ -704,13 +802,28 @@ def disable_kill_switch() -> None:
     if _KS_ENABLED_BY_US is False and not core.get_options().get("kill_switch"):
         return
     try:
-        run_hidden([system_exe("netsh.exe"), "advfirewall", "firewall", "delete", "rule", f"name={_KS_RULE}"], timeout=8)
+        had_tracked = bool(_KS_V6_RULES_ACTIVE)
+        rules_to_delete = [_KS_RULE, _KS_RULE_V6]
+        for rule_name in _KS_V6_RULES_ACTIVE:
+            if rule_name not in rules_to_delete:
+                rules_to_delete.append(rule_name)
+        for rule_name in rules_to_delete:
+            run_hidden([system_exe("netsh.exe"), "advfirewall", "firewall", "delete", "rule", f"name={rule_name}"], timeout=8)
+        if not had_tracked:
+            for idx in range(2, 65):
+                res = run_hidden(
+                    [system_exe("netsh.exe"), "advfirewall", "firewall", "delete", "rule", f"name={_KS_RULE_V6}-{idx}"],
+                    timeout=8,
+                )
+                if res.returncode != 0 or not (res.stdout or "").strip():
+                    break
+        _KS_V6_RULES_ACTIVE.clear()
         _KS_ENABLED_BY_US = False
     except Exception:
         pass
 
 
-def enable_kill_switch(server_ip: str | None = None) -> None:
+def enable_kill_switch(server_ip: str | list[str] | None = None) -> None:
     global _KS_ENABLED_BY_US
     if not is_admin():
         raise RuntimeError("Kill Switch требует прав администратора")
@@ -732,6 +845,32 @@ def enable_kill_switch(server_ip: str | None = None) -> None:
     ], timeout=12)
     if res.returncode != 0:
         raise RuntimeError((res.stderr or res.stdout or "Ошибка Windows Firewall").strip()[:300])
+    v6_ranges = compute_kill_switch_ranges_v6(server_ip)
+    if v6_ranges:
+        local_v6 = _physical_ipv6_addrs()
+        chunks = _chunk_cidrs(v6_ranges, max_items=120, max_chars=3500)
+        created_v6: list[str] = []
+        for idx, chunk in enumerate(chunks):
+            rule_name = _KS_RULE_V6 if idx == 0 else f"{_KS_RULE_V6}-{idx + 1}"
+            cmd = [
+                system_exe("netsh.exe"), "advfirewall", "firewall", "add", "rule",
+                f"name={rule_name}",
+                "dir=out",
+                "action=block",
+                "profile=any",
+                "enable=yes",
+            ]
+            if local_v6:
+                cmd.append(f"localip={','.join(local_v6)}")
+            cmd.append(f"remoteip={','.join(chunk)}")
+            res_v6 = run_hidden(cmd, timeout=12)
+            if res_v6.returncode != 0:
+                _KS_V6_RULES_ACTIVE[:] = created_v6
+                _KS_ENABLED_BY_US = None
+                disable_kill_switch()
+                raise RuntimeError((res_v6.stderr or res_v6.stdout or "Ошибка Windows Firewall (IPv6)").strip()[:300])
+            created_v6.append(rule_name)
+        _KS_V6_RULES_ACTIVE[:] = created_v6
     _KS_ENABLED_BY_US = True
 
 

@@ -23,10 +23,11 @@ def server_endpoint(server: dict) -> tuple[str, int] | None:
     host = str(server.get("host") or "").strip()
     if not host:
         return None
-    if server.get("ss") and server["ss"].get("port"):
-        return host, int(server["ss"]["port"])
     if server.get("hy2") and server["hy2"].get("port"):
         return host, int(server["hy2"]["port"])
+    if server.get("ss") and server["ss"].get("port"):
+        ss_port = int(server["ss"]["port"])
+        return None if ss_port == 8388 else (host, ss_port)
     return host, 443
 
 

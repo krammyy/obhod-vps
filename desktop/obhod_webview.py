@@ -244,6 +244,14 @@ class ObhodBridge:
                 pass
             try:
                 try:
+                    tunnel_on = bool(core.is_obhod_on())
+                except Exception:
+                    tunnel_on = False
+                if not tunnel_on:
+                    self._stop_evt.wait(2.5)
+                    continue
+
+                try:
                     rtt, host = net.probe_tunnel_http(timeout_ms=2200)
                 except Exception:
                     rtt, host = None, "1.1.1.1"
@@ -255,7 +263,7 @@ class ObhodBridge:
                     self._trigger_exit_ip_refresh()
                 opts = core.get_options()
                 if opts.get("log_level") == "diagnostic":
-                    core.emit_log(f"TCP {host}:443 RTT={'—' if rtt is None else str(rtt) + ' мс'}", "NET")
+                    core.emit_log(f"HTTPS {host}:443 RTT={'—' if rtt is None else str(rtt) + ' мс'}", "NET")
 
                 # Multi-IP failover & automatic IP discovery for enabled OBHOD VPS servers
                 now_mono = time.monotonic()
@@ -266,31 +274,34 @@ class ObhodBridge:
                     sid = str(srv.get("id") or "")
                     hosts = core.server_hosts(srv)
                     if len(hosts) > 1:
-                        try:
-                            hrtt = failover.measure_server_latency(srv, timeout=1.5)
-                        except Exception:
-                            hrtt = None
-                        with self._lock:
-                            self._latencies[sid] = hrtt
-                        if hrtt is None:
-                            self._host_fail_counts[sid] = self._host_fail_counts.get(sid, 0) + 1
-                            if (
-                                self._host_fail_counts[sid] >= 2
-                                and now_mono - self._last_host_switch.get(sid, -1e9) >= 15.0
-                            ):
-                                old_host = str(srv.get("host") or "")
-                                new_host, new_rtt = core.switch_server_host(sid, exclude_host=old_host, timeout=1.8)
-                                if new_host and new_host != old_host:
-                                    self._host_fail_counts[sid] = 0
-                                    self._last_host_switch[sid] = now_mono
-                                    changed_any = True
-                                    with self._lock:
-                                        self._latencies[sid] = new_rtt
-                                        self._exit_dirty = True
-                                    core.emit_log(
-                                        f"Отвал IP {old_host} · переключение «{srv['name']}» → {new_host} ({new_rtt} мс)",
-                                        "WARN",
-                                    )
+                        if rtt is None:
+                            try:
+                                hrtt = failover.measure_server_latency(srv, timeout=1.5)
+                            except Exception:
+                                hrtt = None
+                            with self._lock:
+                                self._latencies[sid] = hrtt
+                            if hrtt is None:
+                                self._host_fail_counts[sid] = self._host_fail_counts.get(sid, 0) + 1
+                                if (
+                                    self._host_fail_counts[sid] >= 2
+                                    and now_mono - self._last_host_switch.get(sid, -1e9) >= 15.0
+                                ):
+                                    old_host = str(srv.get("host") or "")
+                                    new_host, new_rtt = core.switch_server_host(sid, exclude_host=old_host, timeout=1.8)
+                                    if new_host and new_host != old_host:
+                                        self._host_fail_counts[sid] = 0
+                                        self._last_host_switch[sid] = now_mono
+                                        changed_any = True
+                                        with self._lock:
+                                            self._latencies[sid] = new_rtt
+                                            self._exit_dirty = True
+                                        core.emit_log(
+                                            f"Отвал IP {old_host} · переключение «{srv['name']}» → {new_host} ({new_rtt} мс)",
+                                            "WARN",
+                                        )
+                            else:
+                                self._host_fail_counts[sid] = 0
                         else:
                             self._host_fail_counts[sid] = 0
                     sync_interval = 30.0 if self._last_ip_sync.get(sid, 0.0) > 0 else 5.0
@@ -310,41 +321,30 @@ class ObhodBridge:
                             )
                             changed_any = True
 
-                # Periodic automatic ping refresh: all VPNs every 5 min, active VPNs every 30 s
-                if not self._ping_refresh_busy:
-                    if now_mono - self._last_all_ping >= 300.0:
-                        self._last_all_ping = now_mono
-                        self._last_active_ping = now_mono
-                        self._start_bg_ping(list(all_servers_now))
-                    elif now_mono - self._last_active_ping >= 30.0:
-                        active_list = [s for s in all_servers_now if s.get("enabled")]
-                        if active_list:
-                            self._last_active_ping = now_mono
-                            self._start_bg_ping(active_list)
-
-                # Per-VPN failover checks when enabled VPNs have backups
+                # Per-VPN failover checks: probe backups only when the active tunnel actually fails
                 self._failover.threshold = int(opts.get("failover_threshold", 3))
                 self._failover.auto_return = bool(opts.get("auto_return", True))
-                enabled_with_bak = [
-                    s for s in all_servers_now
-                    if s.get("enabled") and s.get("backup_id") and not core.native_protocol(s)
-                ]
-                for srv in enabled_with_bak:
-                    try:
-                        srtt = failover.measure_server_latency(srv, timeout=1.5)
-                    except Exception:
-                        srtt = None
-                    with self._lock:
-                        self._latencies[srv["id"]] = srtt
-                    changed, active_bak = self._failover.record(
-                        srv["id"], srtt, backup_id=str(srv.get("backup_id") or "")
-                    )
-                    if changed:
-                        changed_any = True
-                        if active_bak:
-                            core.emit_log(f"Failover «{srv['name']}»: переключение на резерв", "WARN")
-                        else:
-                            core.emit_log(f"Failover «{srv['name']}»: основной VPN восстановлен", "OK")
+                if rtt is None:
+                    enabled_with_bak = [
+                        s for s in all_servers_now
+                        if s.get("enabled") and s.get("backup_id") and not core.native_protocol(s)
+                    ]
+                    for srv in enabled_with_bak:
+                        try:
+                            srtt = failover.measure_server_latency(srv, timeout=1.5)
+                        except Exception:
+                            srtt = None
+                        with self._lock:
+                            self._latencies[srv["id"]] = srtt
+                        changed, active_bak = self._failover.record(
+                            srv["id"], srtt, backup_id=str(srv.get("backup_id") or "")
+                        )
+                        if changed:
+                            changed_any = True
+                            if active_bak:
+                                core.emit_log(f"Failover «{srv['name']}»: переключение на резерв", "WARN")
+                            else:
+                                core.emit_log(f"Failover «{srv['name']}»: основной VPN восстановлен", "OK")
                 if changed_any:
                     with self._tunnel_lock:
                         try:
@@ -653,6 +653,8 @@ class ObhodBridge:
             name = str(payload.get("name") or "").strip()
             raw_cfg = str(payload.get("config") or "").strip()
             mode = str(payload.get("mode") or "all")
+            if mode not in core.VPN_ROUTING_MODES:
+                raise ValueError("Режим трафика должен быть all, except или only")
             rules_raw = str(payload.get("rules") or "")
             rules_list = [r.strip() for r in rules_raw.splitlines() if r.strip()] if mode != "all" else []
             ks_enabled = bool(payload.get("kill_switch", False))
@@ -670,7 +672,56 @@ class ObhodBridge:
                 if srv is None:
                     return {"ok": False, "error": "VPN не найден"}
                 prev_strict = bool(srv.get("kill_switch") and srv.get("kill_switch_strict_when_off"))
-                if raw_cfg and core.native_protocol(srv):
+                migrated_wg = False
+                unlink_after_update: Path | None = None
+                if "awg_id" in srv:
+                    import obhod_awg
+                    cfg_text = raw_cfg
+                    old_native_path = None
+                    try:
+                        old_native_path = core.native_path(srv)
+                    except Exception:
+                        old_native_path = None
+                    if not cfg_text and old_native_path and old_native_path.is_file():
+                        try:
+                            cfg_text = old_native_path.read_text(encoding="utf-8-sig")
+                        except OSError:
+                            cfg_text = ""
+                    low_cfg = cfg_text.lower()
+                    if cfg_text and "[interface]" in low_cfg and "[peer]" in low_cfg and not obhod_awg.is_amneziawg_obfuscated(cfg_text):
+                        parsed_wg = profiles.parse_wireguard_conf(cfg_text, name=name or srv["name"])
+                        data = core.load_servers()
+                        target = next((s for s in data["servers"] if s.get("id") == vpn_id), None)
+                        if target is not None:
+                            target.pop("awg_id", None)
+                            target["outbound"] = parsed_wg["outbound"]
+                            target["host"] = parsed_wg["host"]
+                            target["raw_config"] = cfg_text
+                            target["name"] = (name or target.get("name") or parsed_wg["name"]).strip()[:40]
+                            core.validate_server(target)
+                            core.save_servers(data)
+                            unlink_after_update = old_native_path
+                            raw_cfg = cfg_text
+                            migrated_wg = True
+                elif (
+                    (srv.get("outbound") or {}).get("type") == "wireguard"
+                    and raw_cfg
+                    and raw_cfg != str(srv.get("raw_config") or "").strip()
+                ):
+                    import obhod_awg
+                    if obhod_awg.is_amneziawg_obfuscated(raw_cfg):
+                        return {"ok": False, "error": "Для AmneziaWG с обфускацией добавьте профиль как новый .conf"}
+                    parsed_wg = profiles.parse_wireguard_conf(raw_cfg, name=name or srv["name"])
+                    data = core.load_servers()
+                    target = next((s for s in data["servers"] if s.get("id") == vpn_id), None)
+                    if target is not None:
+                        target["outbound"] = parsed_wg["outbound"]
+                        target["host"] = parsed_wg["host"]
+                        target["raw_config"] = raw_cfg
+                        target["name"] = (name or target.get("name") or parsed_wg["name"]).strip()[:40]
+                        core.validate_server(target)
+                        core.save_servers(data)
+                if not migrated_wg and raw_cfg and core.native_protocol(srv):
                     core.save_native_config(srv, raw_cfg)
                 core.update_vpn(
                     vpn_id,
@@ -683,6 +734,11 @@ class ObhodBridge:
                     kill_switch_rules=ks_rules_list,
                     kill_switch_strict_when_off=ks_strict,
                 )
+                if unlink_after_update is not None:
+                    try:
+                        unlink_after_update.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 if srv.get("enabled") or (ks_enabled and ks_strict) or prev_strict:
                     with self._tunnel_lock:
                         ok, msg = core.start_multi_obhod(active_overrides=self._failover.overrides())
@@ -716,14 +772,19 @@ class ObhodBridge:
                     rec["raw_config"] = raw_cfg
                     added = [core.add_server(rec)]
                 elif "[interface]" in low and "[peer]" in low:
-                    import tempfile
-                    with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False, encoding="utf-8") as tmp:
-                        tmp.write(raw_cfg)
-                        tmp_path = Path(tmp.name)
-                    try:
-                        added = [core.import_awg(tmp_path)]
-                    finally:
-                        tmp_path.unlink(missing_ok=True)
+                    import obhod_awg
+                    if not obhod_awg.is_amneziawg_obfuscated(raw_cfg):
+                        rec = profiles.parse_wireguard_conf(raw_cfg, name=name)
+                        added = [core.add_server(rec)]
+                    else:
+                        import tempfile
+                        with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False, encoding="utf-8") as tmp:
+                            tmp.write(raw_cfg)
+                            tmp_path = Path(tmp.name)
+                        try:
+                            added = [core.import_awg(tmp_path)]
+                        finally:
+                            tmp_path.unlink(missing_ok=True)
                 elif "remote " in low and ("<ca>" in low or "dev tun" in low or "dev tap" in low):
                     import tempfile
                     with tempfile.NamedTemporaryFile("w", suffix=".ovpn", delete=False, encoding="utf-8") as tmp:
@@ -767,11 +828,16 @@ class ObhodBridge:
                 enable_this = idx == 0 and not had_any_enabled
                 if enable_this:
                     should_auto_start = True
+                eff_mode = mode
+                eff_rules = rules_list
+                if mode == "all" and not rules_list and rec.get("vpn_mode") == "only" and rec.get("vpn_rules"):
+                    eff_mode = "only"
+                    eff_rules = list(rec["vpn_rules"])
                 core.update_vpn(
                     rec["id"],
                     name=(name if name and len(added) == 1 else rec["name"]),
-                    vpn_mode=mode,
-                    vpn_rules=rules_list,
+                    vpn_mode=eff_mode,
+                    vpn_rules=eff_rules,
                     enabled=enable_this,
                     kill_switch=ks_enabled,
                     kill_switch_scope=ks_scope,
@@ -849,6 +915,7 @@ class ObhodBridge:
                 log_enabled=True,
                 log_level=lvl,
                 log_dir=str(payload.get("log_dir") or "").strip(),
+                browser_privacy=bool(payload.get("browser_privacy", opts.get("browser_privacy", True))),
             )
             validated["auto_return"] = bool(payload.get("auto_return", True))
             validated["auto_update"] = bool(payload.get("auto_update", True))

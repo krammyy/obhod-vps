@@ -59,7 +59,7 @@ class VPNService :
 
         val builder =
             Builder()
-                .setSession("OBHOD")
+                .setSession("LocalLink")
                 .setMtu(options.mtu)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

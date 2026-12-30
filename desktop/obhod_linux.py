@@ -211,12 +211,74 @@ def launch_singbox(cfg: Path) -> bool:
     return proc.poll() is None and tun_up()
 
 
+_FF_PRIVACY_BEGIN = "// BEGIN OBHOD PRIVACY"
+_FF_PRIVACY_END = "// END OBHOD PRIVACY"
+_FF_PRIVACY_BLOCK = (
+    f"{_FF_PRIVACY_BEGIN}\n"
+    'user_pref("media.peerconnection.ice.default_address_only", true);\n'
+    'user_pref("geo.enabled", false);\n'
+    'user_pref("network.trr.mode", 5);\n'
+    f"{_FF_PRIVACY_END}\n"
+)
+
+
+def _firefox_profile_dirs() -> list[Path]:
+    home = Path.home()
+    roots = [
+        home / ".mozilla" / "firefox",
+        home / ".var" / "app" / "org.mozilla.firefox" / ".mozilla" / "firefox",
+        home / "snap" / "firefox" / "common" / ".mozilla" / "firefox",
+    ]
+    profiles: list[Path] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for prefs in root.glob("*/prefs.js"):
+            if prefs.is_file() and prefs.parent not in profiles:
+                profiles.append(prefs.parent)
+    return profiles
+
+
+def _strip_ff_privacy_block(text: str) -> str:
+    pattern = re.compile(
+        rf"(?:^|\n){re.escape(_FF_PRIVACY_BEGIN)}.*?{re.escape(_FF_PRIVACY_END)}\n?",
+        re.DOTALL,
+    )
+    cleaned = pattern.sub("\n", text)
+    return cleaned.lstrip("\n") if not text.startswith("\n") else cleaned
+
+
 def apply_privacy_policies() -> None:
-    pass
+    for prof in _firefox_profile_dirs():
+        user_js = prof / "user.js"
+        existing = ""
+        if user_js.is_file():
+            try:
+                existing = user_js.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+        cleaned = _strip_ff_privacy_block(existing)
+        if cleaned and not cleaned.endswith("\n"):
+            cleaned += "\n"
+        try:
+            user_js.write_text(cleaned + _FF_PRIVACY_BLOCK, encoding="utf-8")
+        except OSError:
+            pass
 
 
 def restore_privacy_policies() -> None:
-    pass
+    for prof in _firefox_profile_dirs():
+        user_js = prof / "user.js"
+        if not user_js.is_file():
+            continue
+        try:
+            existing = user_js.read_text(encoding="utf-8", errors="replace")
+            if _FF_PRIVACY_BEGIN not in existing:
+                continue
+            cleaned = _strip_ff_privacy_block(existing)
+            user_js.write_text(cleaned, encoding="utf-8")
+        except OSError:
+            pass
 
 
 def privacy_policies_ok() -> bool:
@@ -308,35 +370,42 @@ def _nft_cmd(args: list[str]) -> subprocess.CompletedProcess | None:
         return None
 
 
-def enable_kill_switch(vpn_server_ip: str = "") -> None:
+def enable_kill_switch(vpn_server_ip: str | list[str] = "") -> None:
     """Block non-VPN egress on Linux using a dedicated nftables table."""
     import ipaddress
     disable_kill_switch()
-    allow_server = ""
-    allow_server6 = ""
-    if vpn_server_ip:
+    raw_ips: list[str] = []
+    if isinstance(vpn_server_ip, str):
+        if vpn_server_ip.strip():
+            raw_ips.append(vpn_server_ip.strip())
+    elif vpn_server_ip:
+        raw_ips = [str(item).strip() for item in vpn_server_ip if str(item).strip()]
+    allow_v4: list[str] = []
+    allow_v6: list[str] = []
+    for raw in raw_ips:
         try:
-            parsed_ip = ipaddress.ip_address(str(vpn_server_ip).strip())
-            if isinstance(parsed_ip, ipaddress.IPv4Address):
-                allow_server = f"ip daddr {parsed_ip} accept;"
-            elif isinstance(parsed_ip, ipaddress.IPv6Address):
-                allow_server6 = f"ip6 daddr {parsed_ip} accept;"
+            parsed_ip = ipaddress.ip_address(raw)
+            if isinstance(parsed_ip, ipaddress.IPv4Address) and str(parsed_ip) not in allow_v4:
+                allow_v4.append(str(parsed_ip))
+            elif isinstance(parsed_ip, ipaddress.IPv6Address) and str(parsed_ip) not in allow_v6:
+                allow_v6.append(str(parsed_ip))
         except ValueError:
             pass
     ruleset = (
         f"add table inet {_NFT_TABLE}\n"
         f"add chain inet {_NFT_TABLE} output {{ type filter hook output priority 0; policy drop; }}\n"
         f"add rule inet {_NFT_TABLE} output oifname \"lo\" accept\n"
+        f"add rule inet {_NFT_TABLE} output oifname \"vnic*\" accept\n"
         f"add rule inet {_NFT_TABLE} output oifname \"obh*\" accept\n"
         f"add rule inet {_NFT_TABLE} output oifname \"tun*\" accept\n"
         f"add rule inet {_NFT_TABLE} output ct state established,related accept\n"
         f"add rule inet {_NFT_TABLE} output ip daddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8 }} accept\n"
         f"add rule inet {_NFT_TABLE} output ip6 daddr {{ ::1, fc00::/7, fe80::/10 }} accept\n"
     )
-    if allow_server:
-        ruleset += f"add rule inet {_NFT_TABLE} output {allow_server}\n"
-    if allow_server6:
-        ruleset += f"add rule inet {_NFT_TABLE} output {allow_server6}\n"
+    for ip4 in allow_v4:
+        ruleset += f"add rule inet {_NFT_TABLE} output ip daddr {ip4} accept;\n"
+    for ip6 in allow_v6:
+        ruleset += f"add rule inet {_NFT_TABLE} output ip6 daddr {ip6} accept;\n"
     nft = shutil.which("nft") or "/usr/sbin/nft"
     if not Path(nft).is_file():
         raise RuntimeError("nftables (nft) не найден для Kill Switch")

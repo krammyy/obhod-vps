@@ -33,6 +33,18 @@ object ObhodProtocolParser {
     )
 
     private const val ZERO_UUID = "00000000-0000-0000-0000-000000000000"
+    private const val NEUTRAL_USER_AGENT =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    private val ipv4LiteralRegex = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
+
+    private fun attachDomainResolverIfNeeded(out: JSONObject) {
+        val server = out.optString("server", "").trim().removePrefix("[").removeSuffix("]")
+        if (server.isNotEmpty() && !ipv4LiteralRegex.matches(server) && !server.contains(':')) {
+            if (!out.has("domain_resolver")) {
+                out.put("domain_resolver", "dns-local")
+            }
+        }
+    }
 
     private fun deviceHwid(context: Context?): String {
         val aid = context?.let {
@@ -119,6 +131,7 @@ object ObhodProtocolParser {
         if (parsed.outbounds.size == 1) {
             val out = JSONObject(parsed.outbounds[0].toString())
             out.put("tag", tagPrefix)
+            attachDomainResolverIfNeeded(out)
             return tagPrefix to listOf(out)
         }
         // Multiple transports (e.g. obhod:// with hy2 + ss)
@@ -128,6 +141,7 @@ object ObhodProtocolParser {
             val out = JSONObject(rawOut.toString())
             val subTag = "${tagPrefix}_t$idx"
             out.put("tag", subTag)
+            attachDomainResolverIfNeeded(out)
             tagged.add(out)
             subTags.add(subTag)
         }
@@ -206,7 +220,7 @@ object ObhodProtocolParser {
             connectTimeout = 10_000
             readTimeout = 15_000
             instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "sing-box/1.14.9 OBHOD/3.1.2 (Android)")
+            setRequestProperty("User-Agent", NEUTRAL_USER_AGENT)
             setRequestProperty("Accept", "text/plain, application/octet-stream, application/json, */*")
             setRequestProperty("x-hwid", deviceHwid(context))
             setRequestProperty("x-device-os", "Android")

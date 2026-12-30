@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import platform
 import re
@@ -449,6 +450,70 @@ def _parse_xray_json_configs(text: str) -> list[dict]:
     return servers
 
 
+def parse_wireguard_conf(text: str, name: str = "") -> dict:
+    """Parse a plain WireGuard .conf into a sing-box WireGuard server record."""
+    import obhod_awg
+
+    obhod_awg.validate_config(text)
+    if obhod_awg.is_amneziawg_obfuscated(text):
+        raise ValueError("AmneziaWG obfuscation requires native engine")
+
+    cleaned = text.removeprefix("\ufeff").replace("\r\n", "\n")
+    interface: dict[str, str] = {}
+    peer: dict[str, str] = {}
+    fields = None
+    for raw_line in cleaned.split("\n"):
+        line = raw_line.partition("#")[0].strip()
+        if not line:
+            continue
+        low = line.lower()
+        if low == "[interface]":
+            fields = interface
+        elif low == "[peer]":
+            fields = peer
+        elif fields is not None and "=" in line:
+            key, _, val = line.partition("=")
+            fields[key.strip().lower()] = val.strip()
+
+    ep_host, _, ep_port = peer["endpoint"].rpartition(":")
+    host = ep_host[1:-1] if (ep_host.startswith("[") and ep_host.endswith("]")) else ep_host
+    port = int(ep_port)
+    local_address = [item.strip() for item in interface["address"].split(",") if item.strip()]
+
+    outbound: dict = {
+        "type": "wireguard",
+        "server": host,
+        "server_port": port,
+        "private_key": interface["privatekey"],
+        "peer_public_key": peer["publickey"],
+        "local_address": local_address,
+    }
+    if "presharedkey" in peer:
+        outbound["pre_shared_key"] = peer["presharedkey"]
+    if "mtu" in interface:
+        outbound["mtu"] = int(interface["mtu"])
+
+    rec = core.validate_server({
+        "id": core.new_server_id(),
+        "name": name.strip()[:40] or host or "WireGuard",
+        "host": host,
+        "added": time.strftime("%Y-%m-%d"),
+        "outbound": outbound,
+        "raw_config": text,
+    })
+    rec["raw_config"] = text
+    allowed_raw = peer.get("allowedips", "")
+    if allowed_raw and not obhod_awg._is_full_tunnel_allowed_ips(text):
+        allowed_cidrs = [
+            item.strip() for item in allowed_raw.split(",")
+            if item.strip() and item.strip() not in ("0.0.0.0/0", "::/0")
+        ]
+        if allowed_cidrs:
+            rec["vpn_mode"] = "only"
+            rec["vpn_rules"] = allowed_cidrs
+    return rec
+
+
 def _extract_awg_host(text: str) -> str:
     for line in text.splitlines():
         clean = line.partition("#")[0].strip()
@@ -563,19 +628,22 @@ def _parse_obhod_bundle(doc: dict) -> tuple[list[dict], dict]:
                     "added": time.strftime("%Y-%m-%d"),
                     "outbound": ob,
                 })
-            elif kind in ("amneziawg", "awg"):
+            elif kind in ("amneziawg", "awg", "wireguard", "wg"):
                 import obhod_awg
                 cfg_text = _decode_bundle_config(item)
                 obhod_awg.validate_config(cfg_text)
                 host = str(item.get("host") or "").strip() or _extract_awg_host(cfg_text)
-                rec = {
-                    "id": core.new_server_id(),
-                    "name": custom_name or host or "AmneziaWG",
-                    "host": host,
-                    "added": time.strftime("%Y-%m-%d"),
-                    "_native_protocol": "amneziawg",
-                    "_native_config": cfg_text,
-                }
+                if not obhod_awg.is_amneziawg_obfuscated(cfg_text):
+                    rec = parse_wireguard_conf(cfg_text, name=custom_name or host or "WireGuard")
+                else:
+                    rec = {
+                        "id": core.new_server_id(),
+                        "name": custom_name or host or "AmneziaWG",
+                        "host": host,
+                        "added": time.strftime("%Y-%m-%d"),
+                        "_native_protocol": "amneziawg",
+                        "_native_config": cfg_text,
+                    }
             elif kind in ("openvpn", "ovpn"):
                 import obhod_openvpn
                 cfg_text = _decode_bundle_config(item)
@@ -707,7 +775,7 @@ def _device_hwid() -> str:
                     return value.strip()
         except OSError:
             pass
-    return f"obhod-{uuid.getnode():012x}"
+    return hashlib.sha256(f"{uuid.getnode():012x}".encode("ascii")).hexdigest()[:32]
 
 
 def _subscription_headers() -> dict[str, str]:
@@ -715,7 +783,7 @@ def _subscription_headers() -> dict[str, str]:
     os_ver = platform.version() or platform.release() or "10.0"
     model = re.sub(r"[^\x20-\x7e]", "", socket.gethostname() or "PC")[:64] or "PC"
     return {
-        "User-Agent": f"sing-box/1.14.9 {core.APP_NAME}/{core.APP_VERSION}",
+        "User-Agent": core.NEUTRAL_USER_AGENT,
         "Accept": "text/plain, application/octet-stream, application/json, */*",
         "x-hwid": _device_hwid(),
         "x-device-os": os_name,

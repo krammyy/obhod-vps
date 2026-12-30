@@ -26,12 +26,13 @@ from pathlib import Path
 from typing import TypeGuard
 
 APP_NAME = "OBHOD"
-APP_VERSION = "3.1.4"
+APP_VERSION = "3.1.5"
 DEVELOPER = "krammy"
 BUNDLED_SERVER_FILE = "server.json"
-TUN_NAME = "obh"
+TUN_NAME = "vnic"
 TUN_ADDR = "198.18.0.1"
 TUN_IPV6_ADDR = "fdfe:dcba:9876::1/126"
+NEUTRAL_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 LINK_SCHEME = "obhod://add?d="
 SYNC_VIP = "198.18.0.254"
 SYNC_PORT = 19444
@@ -161,6 +162,7 @@ DEFAULT_OPTIONS = {
     "failover_cooldown_sec": 60,
     "auto_return": True,
     "auto_update": True,
+    "browser_privacy": True,
     "theme": "dark",
 }
 LOG_LEVELS = {
@@ -290,6 +292,7 @@ def get_options() -> dict:
     result["log_dir"] = str(result["log_dir"] or "").strip()
     result["auto_return"] = bool(result.get("auto_return", True))
     result["auto_update"] = bool(result.get("auto_update", True))
+    result["browser_privacy"] = bool(result.get("browser_privacy", True))
     if result.get("theme") == "graphite":
         result["theme"] = "classic"
     if result.get("theme") not in ("dark", "light", "classic"):
@@ -563,7 +566,8 @@ def validate_options(transport: str, doh: str, mtu: str, *,
                      log_enabled: bool | None = None,
                      log_level: str | None = None,
                      log_dir: str | None = None,
-                     server_selection: str | None = None) -> dict:
+                     server_selection: str | None = None,
+                     browser_privacy: bool | None = None) -> dict:
     if transport not in TRANSPORTS:
         raise ValueError("Неизвестный транспорт")
     doh = doh.strip()
@@ -600,6 +604,7 @@ def validate_options(transport: str, doh: str, mtu: str, *,
         "server_selection": sel,
         "failover_threshold": current.get("failover_threshold", 3),
         "failover_cooldown_sec": current.get("failover_cooldown_sec", 60),
+        "browser_privacy": current.get("browser_privacy", True) if browser_privacy is None else bool(browser_privacy),
     }
 
 
@@ -1660,7 +1665,7 @@ def sync_server_ips(server: dict, timeout: float = 3.5) -> tuple[bool, list[str]
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     req = urllib.request.Request(
         f"http://{SYNC_VIP}:{SYNC_PORT}/api/ips",
-        headers={"X-Obhod-Token": token, "User-Agent": f"{APP_NAME}/{APP_VERSION}"},
+        headers={"X-Obhod-Token": token, "User-Agent": NEUTRAL_USER_AGENT},
     )
     try:
         with opener.open(req, timeout=timeout) as resp:
@@ -1854,9 +1859,13 @@ def build_outbounds(server: dict, transport: str) -> tuple[list[dict], str]:
     for h_idx, host in enumerate(hosts):
         suffix = "" if h_idx == 0 else f"-{h_idx}"
         if hy2 and transport in ("auto", "hy2"):
-            tls = {"enabled": True, "server_name": hy2.get("sni") or "obhod.fast", "alpn": ["h3"], "insecure": True}
-            if hy2.get("cert"):
-                tls["certificate"] = hy2["cert"]
+            tls: dict = {"enabled": True, "server_name": hy2.get("sni") or "obhod.fast", "alpn": ["h3"]}
+            cert_pem = str(hy2.get("cert") or "").strip()
+            if cert_pem:
+                tls["certificate"] = cert_pem
+                tls["insecure"] = False
+            else:
+                tls["insecure"] = True
             item = {
                 "type": "hysteria2", "tag": f"hy2{suffix}", "server": host, "server_port": int(hy2["port"]),
                 "password": hy2["password"], "up_mbps": 500, "down_mbps": 500, "tls": tls,
@@ -1947,6 +1956,41 @@ def _subtract_cidrs(excludes: list[str], includes: list[str]) -> list[str]:
         for p in ipaddress.collapse_addresses(parts):
             result.append(str(p))
     return result
+
+
+def _split_wireguard_endpoints(outbounds: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Separate sing-box 1.13+ WireGuard endpoints from outbounds."""
+    remaining: list[dict] = []
+    endpoints: list[dict] = []
+    for ob in outbounds:
+        if ob.get("type") != "wireguard":
+            remaining.append(ob)
+            continue
+        local_addrs = list(ob["local_address"])
+        has_ipv6 = any(":" in str(a) for a in local_addrs)
+        peer: dict = {
+            "address": ob["server"],
+            "port": int(ob["server_port"]),
+            "public_key": ob["peer_public_key"],
+            "allowed_ips": ["0.0.0.0/0", "::/0"] if has_ipv6 else ["0.0.0.0/0"],
+        }
+        if "pre_shared_key" in ob:
+            peer["pre_shared_key"] = ob["pre_shared_key"]
+        if "reserved" in ob:
+            peer["reserved"] = list(ob["reserved"])
+        ep: dict = {
+            "type": "wireguard",
+            "tag": ob["tag"],
+            "address": local_addrs,
+            "private_key": ob["private_key"],
+            "peers": [peer],
+        }
+        if "mtu" in ob:
+            ep["mtu"] = int(ob["mtu"])
+        if "domain_resolver" in ob:
+            ep["domain_resolver"] = ob["domain_resolver"]
+        endpoints.append(ep)
+    return remaining, endpoints
 
 
 def build_config(mode: str = "vpn_minus", server: dict | None = None, target: str = "desktop") -> dict:
@@ -2068,6 +2112,7 @@ def build_config(mode: str = "vpn_minus", server: dict | None = None, target: st
         route_rules.append({"ip_is_private": True, "outbound": "direct"})
         if not android and lists.get("proxy_apps"):
             route_rules.append({"process_name": lists["proxy_apps"], "outbound": final})
+            dns_rules.append({"process_name": lists["proxy_apps"], "server": "doh"})
         if proxy_domains:
             route_rules.append({"domain_suffix": proxy_domains, "outbound": final})
             dns_rules.append({"domain_suffix": proxy_domains, "server": "doh"})
@@ -2076,8 +2121,6 @@ def build_config(mode: str = "vpn_minus", server: dict | None = None, target: st
     elif mode == "vpn":
         # VPN : all internet traffic through VPN; LAN stays local.
         route_rules.append({"ip_is_private": True, "outbound": "direct"})
-        if privacy:
-            route_rules.append({"ip_version": 6, "action": "reject"})
         route_final = final
         dns_final = "doh"
     else:
@@ -2085,6 +2128,7 @@ def build_config(mode: str = "vpn_minus", server: dict | None = None, target: st
         route_rules.append({"ip_is_private": True, "outbound": "direct"})
         if not android and lists.get("direct_apps"):
             route_rules.append({"process_name": lists["direct_apps"], "outbound": "direct"})
+            dns_rules.append({"process_name": lists["direct_apps"], "server": "dns-local"})
         if direct_domains:
             route_rules.append({"domain_suffix": direct_domains, "outbound": "direct"})
             dns_rules.append({"domain_suffix": direct_domains, "server": "dns-local"})
@@ -2093,6 +2137,9 @@ def build_config(mode: str = "vpn_minus", server: dict | None = None, target: st
         route_final = final
         dns_final = "doh"
 
+    if route_final != "direct":
+        route_rules.append({"ip_version": 6, "action": "reject"})
+
     kill_switch = bool(options.get("kill_switch"))
     sb_log_level = {"minimal": "error", "standard": "info", "diagnostic": "debug"}.get(
         options.get("log_level", "standard"), "info"
@@ -2100,15 +2147,16 @@ def build_config(mode: str = "vpn_minus", server: dict | None = None, target: st
     tun = {
         "type": "tun",
         "tag": "tun-in",
-        "interface_name": f"obh{int(time.time()) % 1000000}",
-        "address": [f"{TUN_ADDR}/30", TUN_IPV6_ADDR] if (privacy or kill_switch) else [f"{TUN_ADDR}/30"],
+        "interface_name": f"vnic{int(time.time()) % 1000000}",
+        "address": [f"{TUN_ADDR}/30", TUN_IPV6_ADDR],
         "mtu": 1280 if android else int(options["mtu"]),
         "auto_route": True,
         "strict_route": privacy or kill_switch,
         "stack": "system" if android else "mixed",
         "route_exclude_address": route_exclude + [host_cidr],
     }
-    return {
+    outbounds, endpoints = _split_wireguard_endpoints(outbounds)
+    cfg = {
         "log": {"level": sb_log_level, "timestamp": True},
         "dns": {
             "servers": [
@@ -2129,6 +2177,9 @@ def build_config(mode: str = "vpn_minus", server: dict | None = None, target: st
             "final": route_final,
         },
     }
+    if endpoints:
+        cfg["endpoints"] = endpoints
+    return cfg
 
 
 def config_file() -> Path:
@@ -2339,10 +2390,14 @@ def tunnel_ip() -> tuple[bool, str]:
     last_error = ""
     for url, timeout in (("https://1.1.1.1/cdn-cgi/trace", 5), ("https://api.ipify.org", 4)):
         try:
-            request = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+            request = urllib.request.Request(url, headers={"User-Agent": NEUTRAL_USER_AGENT})
             with opener.open(request, timeout=timeout) as response:
                 value = response.read(256).decode("ascii", "replace").strip()
-            if "ip=" in value:
+            if value.startswith("{"):
+                parsed = json.loads(value)
+                if isinstance(parsed, dict) and parsed.get("ip"):
+                    value = str(parsed["ip"]).strip()
+            elif "ip=" in value:
                 value = next(line.split("=", 1)[1] for line in value.splitlines() if line.startswith("ip="))
             socket.inet_aton(value)
             return True, value
@@ -2394,7 +2449,7 @@ def privacy_status() -> tuple[bool, str]:
         return False, "Политики браузеров не применены"
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        request = urllib.request.Request("https://api6.ipify.org", headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+        request = urllib.request.Request("https://api6.ipify.org", headers={"User-Agent": NEUTRAL_USER_AGENT})
         with opener.open(request, timeout=4) as response:
             value = response.read(128).decode("ascii", "replace").strip()
         socket.inet_pton(socket.AF_INET6, value)
@@ -2709,6 +2764,7 @@ def build_multi_config(
             route_exclude = _subtract_cidrs(route_exclude, parsed["cidrs"])
         if not android and parsed["apps"]:
             route_rules.append({"process_name": parsed["apps"], "outbound": tag})
+            dns_rules.append({"process_name": parsed["apps"], "server": "doh"})
         if parsed["domains"]:
             route_rules.append({"domain_suffix": parsed["domains"], "outbound": tag})
             dns_rules.append({"domain_suffix": parsed["domains"], "server": "doh"})
@@ -2747,6 +2803,7 @@ def build_multi_config(
         parsed = parse_vpn_rules(v.get("vpn_rules") or [])
         if not android and parsed["apps"]:
             route_rules.append({"process_name": parsed["apps"], "outbound": "direct"})
+            dns_rules.append({"process_name": parsed["apps"], "server": "dns-local"})
         if parsed["domains"]:
             route_rules.append({"domain_suffix": parsed["domains"], "outbound": "direct"})
             dns_rules.append({"domain_suffix": parsed["domains"], "server": "dns-local"})
@@ -2772,6 +2829,9 @@ def build_multi_config(
         if tag and route_final == "direct":
             route_final = tag
             dns_final = "doh"
+
+    if route_final != "direct":
+        route_rules.append({"ip_version": 6, "action": "reject"})
 
     reject_all_default = any(
         (v.get("kill_switch_scope") or "vpn_rules") == "all"
@@ -2822,18 +2882,19 @@ def build_multi_config(
     tun = {
         "type": "tun",
         "tag": "tun-in",
-        "interface_name": f"obh{int(time.time()) % 1000000}",
-        "address": [f"{TUN_ADDR}/30", TUN_IPV6_ADDR] if kill_switch else [f"{TUN_ADDR}/30"],
+        "interface_name": f"vnic{int(time.time()) % 1000000}",
+        "address": [f"{TUN_ADDR}/30", TUN_IPV6_ADDR] if (enabled_vpns or kill_switch) else [f"{TUN_ADDR}/30"],
         "mtu": 1280 if android else int(options["mtu"]),
         "auto_route": True,
-        "strict_route": kill_switch,
+        "strict_route": bool(kill_switch or route_final != "direct"),
         "stack": "system" if android else "mixed",
         "route_exclude_address": route_exclude,
     }
     if android:
         tun.pop("interface_name", None)
         tun.pop("strict_route", None)
-    return {
+    outbounds, endpoints = _split_wireguard_endpoints(outbounds)
+    cfg = {
         "log": {"level": sb_log_level, "timestamp": True},
         "dns": {
             "servers": [
@@ -2854,6 +2915,9 @@ def build_multi_config(
             "final": route_final,
         },
     }
+    if endpoints:
+        cfg["endpoints"] = endpoints
+    return cfg
 
 
 def _resolve_cross_engine_auto(
@@ -2933,6 +2997,95 @@ def start_multi_obhod(active_overrides: dict[str, str] | None = None) -> tuple[b
         else:
             sb_enabled.append(srv)
 
+    # Enforce OS-level Kill Switch BEFORE stopping/restarting sing-box (eliminates leak window)
+    opts = get_options()
+    want_ks = bool(opts.get("kill_switch")) or any(
+        v.get("kill_switch") and _normalize_ks_scope(v.get("kill_switch_scope")) == "all"
+        for v in (sb_enabled + strict_locked + native_enabled)
+    )
+    if want_ks and hasattr(plat, "enable_kill_switch"):
+        ks_targets: list[dict] = []
+        for srv in sb_enabled:
+            sid = str(srv.get("id") or "")
+            eff = eff_by_id.get(overrides.get(sid, ""), srv)
+            if is_auto_select(eff):
+                sub_url = str(eff.get("auto_select_group") or "")
+                ks_targets.extend(
+                    s for s in all_servers
+                    if not is_auto_select(s)
+                    and not native_protocol(s)
+                    and (s.get("profile_options") or {}).get("subscription_url") == sub_url
+                )
+            else:
+                ks_targets.append(eff)
+        ks_targets.extend(native_enabled)
+
+        raw_hosts: list[str] = []
+        for srv in ks_targets:
+            if native_protocol(srv):
+                try:
+                    import obhod_failover as failover
+                    native_ep = failover._native_probe_target(srv)
+                    if native_ep and native_ep[0] and native_ep[0] not in raw_hosts:
+                        raw_hosts.append(native_ep[0])
+                except Exception:
+                    pass
+            for h in server_hosts(srv):
+                if h and h not in ("auto", "AmneziaWG", "OpenVPN") and h not in raw_hosts:
+                    raw_hosts.append(h)
+            ob_srv = str((srv.get("outbound") or {}).get("server") or "").strip()
+            if ob_srv and ob_srv not in raw_hosts:
+                raw_hosts.append(ob_srv)
+
+        resolved_ks = _resolve_servers_ips(ks_targets)
+        server_ips: list[str] = []
+        for h in raw_hosts:
+            if _is_ip(h):
+                if h not in server_ips:
+                    server_ips.append(h)
+                continue
+            found_any = False
+            try:
+                for info in socket.getaddrinfo(h, None, socket.AF_UNSPEC):
+                    ip = str(info[4][0]).split("%", 1)[0]
+                    if _is_ip(ip) and ip not in server_ips:
+                        server_ips.append(ip)
+                        found_any = True
+            except OSError:
+                pass
+            if not found_any:
+                fallback_ip = resolved_ks.get(h, "")
+                if fallback_ip and _is_ip(fallback_ip) and fallback_ip not in server_ips:
+                    server_ips.append(fallback_ip)
+        try:
+            plat.enable_kill_switch(server_ips)
+            emit_log("Kill Switch активен · прямой выход в интернет заблокирован", "OK")
+        except Exception as exc:
+            emit_log(f"Kill Switch не удалось включить: {exc}", "WARN")
+    elif not want_ks and hasattr(plat, "disable_kill_switch"):
+        try:
+            plat.disable_kill_switch()
+        except Exception as exc:
+            emit_log(f"Ошибка снятия Kill Switch: {exc}", "WARN")
+
+    # Stop any native engine that is no longer enabled BEFORE launching sing-box
+    want_ovpn = any("ovpn_id" in nv for nv in native_enabled)
+    want_awg = any("awg_id" in nv for nv in native_enabled)
+    if not want_ovpn:
+        try:
+            import obhod_openvpn
+            if obhod_openvpn.is_running():
+                obhod_openvpn.stop()
+        except Exception:
+            pass
+    if not want_awg:
+        try:
+            import obhod_awg
+            if obhod_awg.is_running():
+                obhod_awg.stop()
+        except Exception:
+            pass
+
     # Start sing-box multi-tunnel if any sing-box VPNs are enabled or strict-locked by Kill Switch
     if sb_enabled or strict_locked:
         try:
@@ -2956,23 +3109,18 @@ def start_multi_obhod(active_overrides: dict[str, str] | None = None) -> tuple[b
     else:
         plat.stop_singbox()
 
-    # Stop any native engine that is no longer enabled
-    want_ovpn = any("ovpn_id" in nv for nv in native_enabled)
-    want_awg = any("awg_id" in nv for nv in native_enabled)
-    if not want_ovpn:
+    # Apply or restore browser privacy policies (WebRTC / Geolocation / DoH)
+    if opts.get("browser_privacy", True) and (sb_enabled or native_enabled):
+        if hasattr(plat, "apply_privacy_policies"):
+            try:
+                plat.apply_privacy_policies()
+            except Exception as exc:
+                emit_log(f"Политики приватности браузеров не применены: {exc}", "WARN")
+    elif hasattr(plat, "restore_privacy_policies"):
         try:
-            import obhod_openvpn
-            if obhod_openvpn.is_running():
-                obhod_openvpn.stop()
-        except Exception:
-            pass
-    if not want_awg:
-        try:
-            import obhod_awg
-            if obhod_awg.is_running():
-                obhod_awg.stop()
-        except Exception:
-            pass
+            plat.restore_privacy_policies()
+        except Exception as exc:
+            emit_log(f"Ошибка восстановления политик браузеров: {exc}", "WARN")
 
     # Start native VPNs (WireGuard / AmneziaWG / OpenVPN) if enabled
     for nv in native_enabled:

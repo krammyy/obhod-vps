@@ -111,7 +111,7 @@ def _fetch_checksum(checksums_url: str, asset_name: str) -> str:
     if not checksums_url or not asset_name:
         return ""
     try:
-        req = urllib.request.Request(checksums_url, headers={"User-Agent": f"{core.APP_NAME}/{core.APP_VERSION}"})
+        req = urllib.request.Request(checksums_url, headers={"User-Agent": core.NEUTRAL_USER_AGENT})
         with urllib.request.urlopen(req, timeout=10) as resp:
             text = resp.read(64 * 1024).decode("utf-8", "replace")
         for line in text.splitlines():
@@ -191,7 +191,7 @@ def check_for_update(
     req = urllib.request.Request(
         api_url,
         headers={
-            "User-Agent": f"{core.APP_NAME}/{cur}",
+            "User-Agent": core.NEUTRAL_USER_AGENT,
             "Accept": "application/vnd.github+json",
         },
     )
@@ -254,7 +254,7 @@ def download_update(
     target = dest_dir / name
     tmp = dest_dir / (name + ".part")
     digest = hashlib.sha256()
-    req = urllib.request.Request(asset_url, headers={"User-Agent": f"{core.APP_NAME}/{core.APP_VERSION}"})
+    req = urllib.request.Request(asset_url, headers={"User-Agent": core.NEUTRAL_USER_AGENT})
     downloaded = 0
     try:
         with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:

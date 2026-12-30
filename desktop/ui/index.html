@@ -1072,7 +1072,7 @@
           </div>
         </div>
         <div id="edNativeHint" class="hint-box hidden">
-          Для WireGuard / AmneziaWG / OpenVPN выбор приложений не поддерживается. Если в конфиге указаны офисные подсети (split-tunnel), режим «Весь трафик» сохраняет их автоматически и не забирает обычный интернет.
+          Для AmneziaWG / OpenVPN выбор приложений не поддерживается. Если в конфиге указаны офисные подсети (split-tunnel), режим «Весь трафик» сохраняет их автоматически и не забирает обычный интернет.
         </div>
       </div>
 
@@ -2357,7 +2357,7 @@
 
   function _isNativeProtoSelected() {
     const p = String(document.getElementById("edProto").value || "").toLowerCase();
-    return p === "wireguard" || p === "amneziawg" || p === "openvpn";
+    return p === "amneziawg" || p === "openvpn";
   }
 
   function syncEditorModes() {

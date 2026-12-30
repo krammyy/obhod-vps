@@ -80,14 +80,19 @@ fun ObhodRootApp(
         }
     }
 
-    // Reset persistent Keep-Alive telemetry socket & refresh Exit IP whenever VPN state changes
+    // Reset persistent Keep-Alive telemetry socket & refresh Exit IP whenever VPN is active
     LaunchedEffect(serviceStatus) {
         ObhodMultiCompiler.resetTunnelProbe()
-        delay(350L)
-        val (ip, loc) = ObhodMultiCompiler.probeExitIp(timeoutMs = 2500)
-        if (!ip.isNullOrBlank()) {
-            exitIp = ip
-            exitLoc = loc.orEmpty()
+        if (serviceStatus == Status.Started) {
+            delay(350L)
+            val (ip, loc) = ObhodMultiCompiler.probeExitIp(timeoutMs = 2500)
+            if (!ip.isNullOrBlank()) {
+                exitIp = ip
+                exitLoc = loc.orEmpty()
+            }
+        } else if (serviceStatus == Status.Stopped) {
+            exitIp = ""
+            exitLoc = ""
         }
     }
 
@@ -114,8 +119,9 @@ fun ObhodRootApp(
         }
     }
 
-    // Background telemetry probe every 2.5s (objective 1-RTT Keep-Alive HTTP 204)
-    LaunchedEffect(Unit) {
+    // Background telemetry probe every 2.5s while VPN is active (objective 1-RTT Keep-Alive HTTPS 204)
+    LaunchedEffect(serviceStatus) {
+        if (serviceStatus != Status.Started) return@LaunchedEffect
         while (isActive) {
             val ms = ObhodMultiCompiler.measureTunnelLatency(timeoutMs = 2500)
             telemetryHistory.add(ms)

@@ -136,7 +136,13 @@ def _cidr_to_ovpn_route(cidr: str, gateway: str) -> str | None:
     return None
 
 
-def apply_routing_mode(config: str, mode: str = "vpn", lists: dict | None = None) -> str:
+def apply_routing_mode(
+    config: str,
+    mode: str = "vpn",
+    lists: dict | None = None,
+    *,
+    resolve_domains: bool = False,
+) -> str:
     """Return a runtime OpenVPN config adjusted for VPN / VPN- / VPN+ modes."""
     lists = lists or {}
     lines = config.split("\n")
@@ -161,13 +167,33 @@ def apply_routing_mode(config: str, mode: str = "vpn", lists: dict | None = None
         extra.append("redirect-gateway def1 bypass-dhcp")
     elif mode == "vpn_minus":
         extra.append("redirect-gateway def1 bypass-dhcp")
-        excludes = list(lists.get("always_direct_cidr") or []) + _resolve_domains_v4(lists.get("always_direct_domains") or [])
+        excludes = list(lists.get("always_direct_cidr") or [])
+        direct_domains = list(lists.get("always_direct_domains") or [])
+        if direct_domains:
+            if resolve_domains:
+                excludes += _resolve_domains_v4(direct_domains)
+            else:
+                try:
+                    import obhod_core as core
+                    core.emit_log("OpenVPN: доменные исключения пропущены без локального DNS-резолва (используйте IP/CIDR)", "WARN")
+                except Exception:
+                    pass
         for cidr in dict.fromkeys(excludes):
             if r := _cidr_to_ovpn_route(cidr, "net_gateway"):
                 extra.append(r)
     elif mode == "vpn_plus":
         extra.append("route-nopull")
-        includes = list(lists.get("proxy_cidr") or []) + _resolve_domains_v4(lists.get("proxy_domains") or [])
+        includes = list(lists.get("proxy_cidr") or [])
+        proxy_domains = list(lists.get("proxy_domains") or [])
+        if proxy_domains:
+            if resolve_domains:
+                includes += _resolve_domains_v4(proxy_domains)
+            else:
+                try:
+                    import obhod_core as core
+                    core.emit_log("OpenVPN: доменные правила пропущены без локального DNS-резолва (используйте IP/CIDR)", "WARN")
+                except Exception:
+                    pass
         for cidr in dict.fromkeys(includes):
             if r := _cidr_to_ovpn_route(cidr, "vpn_gateway"):
                 extra.append(r)

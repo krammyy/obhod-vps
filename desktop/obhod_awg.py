@@ -132,7 +132,7 @@ def _exe() -> Path:
     return Path(os.environ.get("ProgramW6432", os.environ.get("ProgramFiles", r"C:\Program Files"))) / "AmneziaWG" / "amneziawg.exe"
 
 
-_LINUX_IFACE = "obhawg"
+_LINUX_IFACE = "vnicwg"
 
 
 def _linux_conf_path() -> Path:
@@ -336,7 +336,14 @@ def _is_full_tunnel_allowed_ips(text: str) -> bool:
     return True
 
 
-def apply_routing_mode(text: str, mode: str = "vpn", lists: dict | None = None, *, kill_switch: bool = False) -> str:
+def apply_routing_mode(
+    text: str,
+    mode: str = "vpn",
+    lists: dict | None = None,
+    *,
+    kill_switch: bool = False,
+    resolve_domains: bool = False,
+) -> str:
     """Return a runtime AmneziaWG config with AllowedIPs adjusted for VPN / VPN- / VPN+."""
     lists = lists or {}
     if mode == "vpn":
@@ -345,7 +352,16 @@ def apply_routing_mode(text: str, mode: str = "vpn", lists: dict | None = None, 
         new_allowed = "0.0.0.0/0" if kill_switch else "0.0.0.0/1, 128.0.0.0/1"
     elif mode == "vpn_plus":
         cidrs = [c for c in (lists.get("proxy_cidr") or []) if ":" not in c]
-        cidrs += _resolve_domains_v4(lists.get("proxy_domains") or [])
+        proxy_domains = list(lists.get("proxy_domains") or [])
+        if proxy_domains:
+            if resolve_domains:
+                cidrs += _resolve_domains_v4(proxy_domains)
+            else:
+                try:
+                    import obhod_core as core
+                    core.emit_log("AmneziaWG: доменные правила пропущены без локального DNS-резолва (используйте IP/CIDR)", "WARN")
+                except Exception:
+                    pass
         unique = list(dict.fromkeys(cidrs))
         if not unique:
             return text  # Keep original AllowedIPs when VPN+ list is empty.
@@ -356,7 +372,16 @@ def apply_routing_mode(text: str, mode: str = "vpn", lists: dict | None = None, 
             "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
         ]
         excludes += [c for c in (lists.get("always_direct_cidr") or []) if ":" not in c]
-        excludes += _resolve_domains_v4(lists.get("always_direct_domains") or [])
+        direct_domains = list(lists.get("always_direct_domains") or [])
+        if direct_domains:
+            if resolve_domains:
+                excludes += _resolve_domains_v4(direct_domains)
+            else:
+                try:
+                    import obhod_core as core
+                    core.emit_log("AmneziaWG: доменные исключения пропущены без локального DNS-резолва (используйте IP/CIDR)", "WARN")
+                except Exception:
+                    pass
         cidrs = _subtract_ipv4_cidrs(excludes)
         if not cidrs:
             return text

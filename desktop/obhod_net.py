@@ -5,6 +5,7 @@ import ctypes as C
 from ctypes import wintypes as W
 import re
 import socket
+import ssl
 import statistics
 import struct
 import subprocess
@@ -18,9 +19,10 @@ PROBE_ENDPOINTS: tuple[tuple[str, int], ...] = (
     ('1.1.1.1', 443),
     ('8.8.8.8', 443),
 )
+ICMP_ECHO_PAYLOAD = b'abcdefghijklmnopqrstuvwabcdefghi'
 HTTP_PROBE_ENDPOINTS: tuple[tuple[str, int, str], ...] = (
-    ('1.1.1.1', 80, 'cp.cloudflare.com'),
-    ('1.0.0.1', 80, 'cp.cloudflare.com'),
+    ('1.1.1.1', 443, 'cp.cloudflare.com'),
+    ('1.0.0.1', 443, 'cp.cloudflare.com'),
 )
 
 _PROBE_LOCK = threading.Lock()
@@ -227,10 +229,15 @@ def probe_tunnel_http(timeout_ms: int = 2500) -> tuple[int | None, str]:
     for offset in range(len(HTTP_PROBE_ENDPOINTS)):
         idx = (ep_idx + offset) % len(HTTP_PROBE_ENDPOINTS)
         ip, port, host_hdr = HTTP_PROBE_ENDPOINTS[idx]
+        raw_sock = None
         sock = None
         try:
-            sock = socket.create_connection((ip, port), timeout=timeout_s)
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            raw_sock = socket.create_connection((ip, port), timeout=timeout_s)
+            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            raw_sock.settimeout(timeout_s)
+            ctx = ssl.create_default_context()
+            sock = ctx.wrap_socket(raw_sock, server_hostname=host_hdr)
+            raw_sock = None
             sock.settimeout(timeout_s)
             warm = _send_keepalive_head(sock, host_hdr)
             if warm is None:
@@ -250,11 +257,12 @@ def probe_tunnel_http(timeout_ms: int = 2500) -> tuple[int | None, str]:
             sock.close()
             return warm, ip
         except OSError:
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+            for s in (sock, raw_sock):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
     return None, HTTP_PROBE_ENDPOINTS[0][0]
 
 
@@ -290,9 +298,9 @@ def icmp_ping(target: str, timeout: int = 1000) -> int | None:
         except OSError:
             dest_ip = socket.gethostbyname(target)
         dest = struct.unpack('<I', socket.inet_aton(dest_ip))[0]
-        payload = C.create_string_buffer(b'OBHOD')
+        payload = C.create_string_buffer(ICMP_ECHO_PAYLOAD, len(ICMP_ECHO_PAYLOAD))
         reply = C.create_string_buffer(256)
-        n = dll.IcmpSendEcho(handle, dest, payload, 5, None, reply, len(reply), timeout)
+        n = dll.IcmpSendEcho(handle, dest, payload, len(ICMP_ECHO_PAYLOAD), None, reply, len(reply), timeout)
         if n:
             _, status, milliseconds = struct.unpack_from('<III', reply)
             if not status:
@@ -421,10 +429,15 @@ def run_diagnostics(server: dict | None = None, *, vpn_on: bool = False) -> dict
 def probe_exit_ip(timeout_s: float = 2.5) -> tuple[str | None, str | None]:
     """Fast lightweight Exit IP + country code lookup via Cloudflare trace."""
     import urllib.request
+    try:
+        import obhod_core as core
+        ua = core.NEUTRAL_USER_AGENT
+    except Exception:
+        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-    for url in ("http://1.1.1.1/cdn-cgi/trace", "https://1.1.1.1/cdn-cgi/trace"):
+    for url in ("https://1.1.1.1/cdn-cgi/trace", "https://1.0.0.1/cdn-cgi/trace"):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "OBHOD/3.1"})
+            req = urllib.request.Request(url, headers={"User-Agent": ua})
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                 body = resp.read(2048).decode("utf-8", "replace")
             ip_val: str | None = None
@@ -457,7 +470,7 @@ def get_net_bytes() -> tuple[int, int]:
                     if len(parts) < 10 or iface == "lo":
                         continue
                     rx, tx = int(parts[0]), int(parts[8])
-                    if iface.startswith("obh") or iface.startswith("tun"):
+                    if iface.startswith(("vnic", "obh", "tun")):
                         tun_rx += rx
                         tun_tx += tx
                     else:
@@ -498,7 +511,7 @@ def get_net_bytes() -> tuple[int, int]:
                 out_oct = struct.unpack_from("<I", raw, off + 576)[0]
                 descr_len = min(256, struct.unpack_from("<I", raw, off + 600)[0])
                 descr = raw[off + 604 : off + 604 + descr_len].decode("ascii", "ignore").lower()
-                if "wintun" in descr or "sing-tun" in descr or "obh" in descr:
+                if "wintun" in descr or "sing-tun" in descr or "vnic" in descr or "obh" in descr:
                     tun_rx += in_oct
                     tun_tx += out_oct
                 elif dw_type in (6, 71):  # Ethernet / Wi-Fi

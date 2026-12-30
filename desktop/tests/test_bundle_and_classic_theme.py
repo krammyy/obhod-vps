@@ -331,7 +331,7 @@ PersistentKeepalive = 25
         # 1. Linux AWG runtime config must NOT live in shared /tmp
         p = awg._linux_conf_path()
         self.assertNotIn("/tmp", str(p))
-        self.assertTrue(str(p).endswith("awg-runtime/obhawg.conf"))
+        self.assertTrue(str(p).endswith("awg-runtime/vnicwg.conf"))
 
         # 2. Linux Kill Switch rejects nftables injection payloads in vpn_server_ip
         captured = {}
